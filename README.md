@@ -28,8 +28,8 @@ Angular ──proxy /api──► Django :8000 ──► SQLite
                             │
                             ├──► worker persistente de agentes
                             ├──► memória/resources/tools locais
-                            └──► API OpenAI-compatible :1234
-                                      └──► modelo carregado localmente
+                            └──► API OpenAI-compatible
+                                      └──► PyTorch :1235 ou LM Studio :1234
 ```
 
 O frontend nunca chama a LLM diretamente. O backend aceita apenas
@@ -42,8 +42,8 @@ No Windows, instale:
 - Git;
 - Python 3.11 ou superior;
 - Node.js 22 LTS ou 24, com npm;
-- LM Studio ou LM Studio Bionic;
-- um modelo de chat local, como Gemma, Qwen ou Llama.
+- Um servidor de inferência local. Use PyTorch com uma GPU NVIDIA com BF16
+  nativo, ou use LM Studio/Bionic com um modelo de chat local.
 
 Confira a instalação:
 
@@ -102,14 +102,56 @@ Use `npm install` somente quando estiver alterando dependências. Avisos de
 `funding` não impedem o projeto de funcionar. Antes de aplicar correções
 automáticas de auditoria com `--force`, confira se elas trocam versões major.
 
-## 4. Instalar LM Studio ou Bionic
+## 4. Iniciar a inferência local
+
+### PyTorch GPU baseline
+
+Use Python 3.11 em um ambiente separado do Django. O serviço carrega
+Qwen2.5-3B-Instruct em BF16 na primeira GPU CUDA, com atenção SDPA e cache KV
+por requisição. A primeira execução baixa cerca de 6,2 GB do checkpoint fixado.
+
+```powershell
+py -3.11 -m venv .venv-inference
+.\.venv-inference\Scripts\python.exe -m pip install -r inference\requirements.txt
+.\.venv-inference\Scripts\python.exe -m inference.server
+```
+
+Use `--checkpoint-dir` se já tiver os arquivos da revisão fixada. O servidor
+escuta em `127.0.0.1:1235`. Em `.env`, configure o Django e reinicie o worker
+e o servidor Django para aplicá-la.
+
+```dotenv
+LOCAL_LLM_BASE_URL=http://127.0.0.1:1235/v1
+LOCAL_LLM_DEFAULT_MODEL=Qwen/Qwen2.5-3B-Instruct
+```
+
+`--gpu-budget-mib` configura o limite do alocador CUDA. O padrão usa até 10 GiB
+e deixa pelo menos 512 MiB da memória livre inicial fora desse limite.
+`--context-limit` limita a soma de entrada e saída a 4.096 tokens por padrão.
+Solicitações de JSON usam instruções no prompt. A busca usa correspondência
+lexical quando o endpoint de embeddings não estiver disponível.
+
+O serviço salva contagens reais de tokens, tempos de prefill, decode, TTFT e
+TPOT e picos de memória em `data/inference/metrics.jsonl`. Ative o profiling
+da conversa para incluir as métricas de cada agente no perfil do workflow.
+Use `--metrics` para selecionar outro arquivo JSONL.
+
+```powershell
+# Com o serviço ativo, usando o ambiente do Django
+.\.venv\Scripts\python.exe -m experiments.workflows
+
+# Em execução separada, com o serviço parado para liberar a GPU
+.\.venv-inference\Scripts\python.exe -m experiments.pytorch_baseline --metrics data/inference/replay.jsonl
+```
+
+### LM Studio ou Bionic
 
 Baixe o instalador na [página oficial do LM Studio](https://lmstudio.ai/download).
 Bionic é um aplicativo separado, feito para fluxos agentic, mas utiliza o mesmo
 runtime local. Para este projeto, o que importa é habilitar sua API local
 OpenAI-compatible.
 
-### Opção A — LM Studio
+#### LM Studio
 
 1. Abra o LM Studio.
 2. Vá em **Discover** e baixe um modelo que caiba na RAM/VRAM disponível. Uma
@@ -128,7 +170,7 @@ Consulte a documentação oficial de
 [servidor local](https://lmstudio.ai/docs/developer/core/server) e dos
 [endpoints OpenAI-compatible](https://lmstudio.ai/docs/developer/openai-compat).
 
-### Opção B — LM Studio Bionic
+#### LM Studio Bionic
 
 1. Abra **Settings → Local Models → Explore**.
 2. Baixe um modelo local e confirme que ele aparece em **Library**.
@@ -141,7 +183,7 @@ Veja o guia oficial para
 [baixar modelos no Bionic](https://lmstudio.ai/docs/bionic/models/download-local-models).
 Não selecione um modelo cloud se o objetivo for manter toda a inferência local.
 
-### Testar a API local
+#### Testar a API local
 
 Com o servidor ativo, execute:
 
@@ -179,6 +221,7 @@ Exemplo:
 ```dotenv
 LOCAL_LLM_BASE_URL=http://127.0.0.1:1234/v1
 LOCAL_LLM_DEFAULT_MODEL=google/gemma-3-4b
+LOCAL_EMBEDDING_BASE_URL=
 LOCAL_EMBEDDING_MODEL=text-embedding-nomic-embed-text-v1.5
 LAN_ACCESS=false
 DJANGO_SECRET_KEY=troque-esta-chave
@@ -188,6 +231,9 @@ DJANGO_DEBUG=true
 - `LOCAL_LLM_BASE_URL`: use a porta exibida no LM Studio/Bionic e mantenha
   `/v1` no final;
 - `LOCAL_LLM_DEFAULT_MODEL`: ID exato retornado por `/v1/models`;
+- `LOCAL_EMBEDDING_BASE_URL`: endpoint local de embeddings com `/v1`. Use
+  `http://127.0.0.1:1234/v1` para manter embeddings no LM Studio quando o chat
+  usar PyTorch. Vazio usa `LOCAL_LLM_BASE_URL`;
 - `LOCAL_EMBEDDING_MODEL`: modelo local de embeddings; se não estiver
   carregado, a busca usa fallback lexical;
 - `LAN_ACCESS=true`: expõe somente o Angular na rede privada pela porta 4200;
@@ -382,6 +428,8 @@ cd ..
 ```text
 backend/             Django, API, worker, memória, tools e persistência
 frontend/            Angular e editor visual de flows
+inference/           serviço local de inferência PyTorch
+experiments/         runners de replay numérico e workflows
 scripts/dev.ps1      launcher local
 data/                banco auxiliar, uploads, usuários e profiling (ignorado)
 .logs/               locks e logs locais (ignorado)

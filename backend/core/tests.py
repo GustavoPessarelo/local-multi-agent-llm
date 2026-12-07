@@ -9,7 +9,7 @@ from django.test import TestCase, override_settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 
-from .local_llm import base_url
+from .local_llm import base_url, embed_text
 from .models import ChatRun, Flow, FlowRun, FlowVersion, MemoryEntry, Message, Project, Resource, ToolDefinition, ToolInvocation
 from .orchestration import FLOW_TEMPLATES, execute_flow, validate_graph
 from .management.commands.seed_demo_flow import non_linear_routing_graph
@@ -22,6 +22,13 @@ class GatewaySecurityTests(TestCase):
     def test_remote_model_endpoint_is_rejected(self):
         with self.assertRaises(ValueError):
             base_url()
+
+    @override_settings(LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:1234/v1/", LOCAL_LLM_BASE_URL="http://127.0.0.1:1235/v1")
+    def test_embedding_requests_can_use_a_separate_local_backend(self):
+        with patch("core.local_llm.httpx.post") as request:
+            request.return_value.json.return_value = {"data": [{"embedding": [1, 0.25]}]}
+            self.assertEqual(embed_text("fixture"), [1.0, 0.25])
+        self.assertEqual(request.call_args.args[0], "http://127.0.0.1:1234/v1/embeddings")
 
 
 class ToolExecutionTests(TestCase):
@@ -131,15 +138,23 @@ class ApiWorkflowTests(TestCase):
         conversation = project.conversations.create(title="Perfil local")
         message = Message.objects.create(conversation=conversation, role="user", content="Teste")
         run = ChatRun.objects.create(conversation=conversation, user_message=message, model="local", profiling_enabled=True)
+
+        def stream(model, messages, *, run_id, agent_id, on_metrics, **kwargs):
+            self.assertEqual((run_id, agent_id), (run.id, "single"))
+            yield "OK"
+            on_metrics({"prompt_tokens": 12, "generated_tokens": 2, "ttft_ms": 54.5})
+
         with TemporaryDirectory() as temp:
             root = Path(temp)
             with override_settings(DATA_ROOT=root, PROFILING_ROOT=root / "profiling"):
-                with patch("core.runtime.stream_chat", return_value=iter(["OK"])):
+                with patch("core.runtime.stream_chat", side_effect=stream):
                     execute_chat_run(run.id)
             run.refresh_from_db()
             self.assertEqual(run.status, "completed")
             self.assertTrue(run.profiling_file.startswith("profiling/Perfil-local_"))
-            self.assertTrue((root / run.profiling_file).is_file())
+            profile = json.loads((root / run.profiling_file).read_text(encoding="utf-8"))
+            self.assertEqual(profile["inference"][0]["generated_tokens"], 2)
+            self.assertIsNotNone(profile["userVisibleFirstOutputMs"])
 
     def test_conversation_and_project_can_be_deleted(self):
         with TemporaryDirectory() as temp:
