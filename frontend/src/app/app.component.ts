@@ -632,8 +632,12 @@ export class AppComponent implements OnInit, OnDestroy {
 
   trackId(_: number, item: {id: number | string}) { return item.id; }
   private toggle(values: string[], value: string) { return values.includes(value) ? values.filter(item => item !== value) : [...values, value]; }
-  private newNode(x: number, y: number, name = `Agente ${this.graph.nodes.length + 1}`): FlowNode { return {id: `agent-${Date.now()}-${Math.floor(Math.random() * 1000)}`, name, x, y, systemPrompt: 'Você é um agente local especializado. Resolva a tarefa com precisão.'}; }
-  private copyGraph(graph: FlowGraph): FlowGraph { return JSON.parse(JSON.stringify(graph)) as FlowGraph; }
+  private newNode(x: number, y: number, name = `Agente ${this.graph.nodes.length + 1}`): FlowNode { return {id: `agent-${Date.now()}-${Math.floor(Math.random() * 1000)}`, name, x, y, model: '', systemPrompt: 'Você é um agente local especializado. Resolva a tarefa com precisão.'}; }
+  private copyGraph(graph: FlowGraph): FlowGraph {
+    const copy = JSON.parse(JSON.stringify(graph)) as FlowGraph;
+    copy.nodes.forEach(node => { node.model ??= ''; });
+    return copy;
+  }
   private render() { this.changeDetector.detectChanges(); }
   private fail(error: unknown) { this.error = error instanceof Error ? error.message : String(error); }
   private async responseError(response: Response) { const text = await response.text(); try { return JSON.parse(text).error ?? text; } catch { return text || 'Falha na requisição.'; } }

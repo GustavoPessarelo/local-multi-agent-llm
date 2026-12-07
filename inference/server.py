@@ -182,7 +182,9 @@ def create_app(backend: InferenceBackend) -> FastAPI:
 
     @app.get("/v1/models")
     async def models():
-        return {"object": "list", "data": [{"id": backend.model_id, "object": "model", "created": 0, "owned_by": "local"}]}
+        ids = backend.model_ids() if hasattr(backend, "model_ids") else [backend.model_id]
+        return {"object": "list", "data": [{"id": model_id, "object": "model", "created": 0, "owned_by": "local"}
+                                          for model_id in ids]}
 
     @app.get("/health")
     async def health():
@@ -190,8 +192,15 @@ def create_app(backend: InferenceBackend) -> FastAPI:
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request, body: ChatRequest):
-        if body.model != backend.model_id:
-            return error(f"Model {body.model!r} is not loaded.", "model_not_found", 404)
+        if hasattr(backend, "resolve"):
+            try:
+                target = backend.resolve(body.model)
+            except KeyError:
+                return error(f"Model {body.model!r} is not registered.", "model_not_found", 404)
+        else:
+            target = backend
+            if body.model != backend.model_id:
+                return error(f"Model {body.model!r} is not loaded.", "model_not_found", 404)
         completion_id = f"chatcmpl-{uuid4().hex}"
         try:
             successors = json.loads(request.headers.get("x-local-successors", "[]"))
@@ -200,23 +209,23 @@ def create_app(backend: InferenceBackend) -> FastAPI:
             stops = (body.stop,) if isinstance(body.stop, str) else tuple(body.stop or ())
             if len(stops) > 4 or any(not stop or len(stop) > 256 for stop in stops):
                 raise ValueError("Provide up to four nonempty stop strings of at most 256 characters.")
-            prompt = await anyio.to_thread.run_sync(backend.encode, chat_messages(body))
-            remaining = backend.context_limit - len(prompt)
-            max_tokens = body.max_completion_tokens or body.max_tokens or min(backend.default_max_tokens, remaining)
+            prompt = await anyio.to_thread.run_sync(target.encode, chat_messages(body))
+            remaining = target.context_limit - len(prompt)
+            max_tokens = body.max_completion_tokens or body.max_tokens or min(target.default_max_tokens, remaining)
             if not prompt or not 0 < max_tokens <= remaining:
-                raise ValueError(f"Prompt and completion must fit within {backend.context_limit} tokens.")
+                raise ValueError(f"Prompt and completion must fit within {target.context_limit} tokens.")
         except ValueError as exc:
             return error(str(exc), "invalid_request_error", 400)
         trace = RequestTrace(completion_id, request.state.received_at, request.headers.get("x-local-run-id"),
                              request.headers.get("x-local-agent-id"), tuple(successors))
         options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
         cancelled = Event()
-        info = {"id": completion_id, "created": int(time()), "model": backend.model_id}
+        info = {"id": completion_id, "created": int(time()), "model": body.model}
         include_metrics = request.headers.get("x-local-inference-metrics") == "1"
 
         async def run_chat(emit=None):
             async with generation_slot:
-                return await anyio.to_thread.run_sync(backend.generate, prompt, options, trace, cancelled, emit)
+                return await anyio.to_thread.run_sync(target.generate, prompt, options, trace, cancelled, emit)
 
         if body.stream:
             include_usage = bool(body.stream_options and body.stream_options.include_usage)
@@ -299,10 +308,21 @@ def baseline_backend(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     baseline_args(parser)
+    parser.add_argument("--registry", type=Path, help="JSON model registry configuration")
+    parser.add_argument("--residency-policy", choices=("on-demand", "lru", "lfu", "cost"), default="lru")
     parser.add_argument("--port", type=int, default=1235)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    uvicorn.run(create_app(baseline_backend(args)), host="127.0.0.1", port=args.port)
+    if args.registry:
+        from .registry import registry_from_file
+        backend = registry_from_file(
+            args.registry, (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
+            (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
+            args.residency_policy, args.metrics,
+        )
+    else:
+        backend = baseline_backend(args)
+    uvicorn.run(create_app(backend), host="127.0.0.1", port=args.port)
 
 
 if __name__ == "__main__":

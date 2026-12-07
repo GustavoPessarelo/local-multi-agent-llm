@@ -73,7 +73,7 @@ def fixture_graph(branch):
     }
 
 
-def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url, model=MODEL):
+def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url, model=MODEL, agent_models=None):
     from django.conf import settings
     from django.core.management import call_command
     from django.test import Client
@@ -118,6 +118,9 @@ def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url, model=MODEL
             conversation = project.conversations.create(title=f"Baseline {index} {task.category}")
             flow = Flow.objects.create(project=project, name=task.category, active_version=1)
             graph = demos[task.demo]() if task.demo else fixture_graph(bool(task.route))
+            for node in graph["nodes"]:
+                if agent_models and node["id"] in agent_models:
+                    node["model"] = agent_models[node["id"]]
             FlowVersion.objects.create(flow=flow, version=1, graph=graph)
             if task.memory:
                 MemoryEntry.objects.create(project=project, kind="project", content=task.memory)
@@ -188,6 +191,7 @@ def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url, model=MODEL
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agent-models", type=Path, help="JSON mapping of agent IDs to model IDs")
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://127.0.0.1:1235/v1")
     parser.add_argument("--embeddings-url", default="", help="Optional loopback embedding service")
@@ -205,7 +209,8 @@ def main():
     django.setup()
     args.metrics.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.metrics.parent, prefix="workflow-") as temp:
-        run_suite(Path(temp), list(tasks())[:args.limit], args.metrics, args.base_url, args.embeddings_url, args.model)
+        run_suite(Path(temp), list(tasks())[:args.limit], args.metrics, args.base_url, args.embeddings_url, args.model,
+                  json.loads(args.agent_models.read_text(encoding="utf-8")) if args.agent_models else None)
 
 
 if __name__ == "__main__":

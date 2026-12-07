@@ -7,7 +7,7 @@ export type Conversation = { id: number; title: string; createdAt: string; updat
 export type ChatMessage = { id?: number; role: 'user' | 'assistant' | 'tool'; content: string; metadata?: Record<string, unknown> };
 export type Resource = { id: number; name: string; sizeBytes: number; preview: string };
 export type Tool = { name: string; displayName: string; description: string; inputSchema: Record<string, string>; requiresApproval: boolean; version: string };
-export type FlowNode = { id: string; name: string; x: number; y: number; systemPrompt: string };
+export type FlowNode = { id: string; name: string; x: number; y: number; systemPrompt: string; model?: string };
 export type FlowEdge = { id: string; source: string; target: string };
 export type FlowGraph = { rootId: string; nodes: FlowNode[]; edges: FlowEdge[] };
 export type Flow = { id: number; name: string; description: string; activeVersion: number; updatedAt: string; graph?: FlowGraph };
@@ -19,7 +19,7 @@ export type RunEvent = {
   targetAgentId?: string | null; targetAgentName?: string | null; depth?: number; decision?: 'delegate' | 'final'; delegated?: boolean;
   objective?: string; instruction?: string; contextPreview?: string; memoryPreview?: string; result?: string; rawProtocol?: string;
   availableDelegations?: TraceAgent[]; durationMs?: number; invocationId?: number; tool?: string | null;
-  arguments?: Record<string, unknown>; resultPreview?: string;
+  arguments?: Record<string, unknown>; resultPreview?: string; model?: string;
 };
 export type ChatRun = {
   id: number; conversationId: number; flowId: number | null; flowName: string | null; flowVersion: number | null;

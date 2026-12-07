@@ -144,7 +144,10 @@ def _history(run: ChatRun) -> list[dict]:
     return history
 
 
-def _stream_response(run: ChatRun, messages: list[dict], agent_id: str, targets=(), *, expose: bool = True) -> str:
+def _stream_response(
+    run: ChatRun, messages: list[dict], agent_id: str, targets=(), *,
+    expose: bool = True, model: str | None = None, successor_models=None,
+) -> str:
     assembled = ""
     pending = ""
     last_flush = monotonic()
@@ -153,8 +156,8 @@ def _stream_response(run: ChatRun, messages: list[dict], agent_id: str, targets=
         return cancellation_requested(run)
 
     for delta in stream_chat(
-        run.model, messages, should_cancel=cancelled, run_id=run.id, agent_id=agent_id,
-        successors=[{"agent_id": target, "model": run.model} for target in targets],
+        model or run.model, messages, should_cancel=cancelled, run_id=run.id, agent_id=agent_id,
+        successors=[{"agent_id": target, "model": (successor_models or {}).get(target, run.model)} for target in targets],
         on_metrics=(lambda metrics: _record_inference(run, metrics)) if run.profiling_enabled else None,
     ):
         if not run.first_token_at:
@@ -233,7 +236,7 @@ def _execute_flow(run: ChatRun) -> str:
         user = f"Solicitação atual:\n{delegated_task}\n\nContexto de outros agentes:\n{context}\n\nMemória relevante:\n{memory or 'Nenhuma'}"
         agent_started = monotonic()
         append_event(
-            run, "agent_started", agentId=current_id, agentName=node["name"], depth=depth,
+            run, "agent_started", model=node.get("model") or run.model, agentId=current_id, agentName=node["name"], depth=depth,
             message=f"{node['name']} está analisando a solicitação.",
             objective=trace_text(delegated_task), instruction=trace_text(node.get("systemPrompt", "")),
             contextPreview=trace_text(context, 4_000), memoryPreview=trace_text(memory or "Nenhuma", 4_000),
@@ -242,7 +245,8 @@ def _execute_flow(run: ChatRun) -> str:
         )
         raw = _stream_response(
             run, [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            current_id, targets, expose=False,
+            current_id, targets, expose=False, model=node.get("model") or run.model,
+            successor_models={target: nodes[target].get("model") or run.model for target in targets},
         )
         target, content = _parse_agent_result(raw, set(targets))
         append_event(

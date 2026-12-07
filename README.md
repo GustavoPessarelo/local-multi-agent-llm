@@ -184,6 +184,60 @@ The runner compares 3B placement with the GPU baseline and 7B placement with
 Accelerate, then submits the same seeded tasks through the Django worker.
 `--workflow-tasks 33` selects the full Step 1 workflow suite.
 
+### Multi-model execution
+
+Start the registry service with one shared GPU/RAM budget.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m inference.server --registry inference/models.example.json --gpu-budget-mib 8192 --host-budget-mib 32768 --residency-policy lru
+```
+
+The example registers BF16 Qwen2.5 0.5B, 3B and 7B checkpoints with pinned
+revisions. Add a local `source` directory to each entry to use downloaded
+weights. Registry entries accept an ID, checkpoint, revision, precision,
+context limit, generation limit, minimum offload ratio, CPU layer indices
+and an optional per-model GPU budget in bytes. Qwen2 and Llama decoders use
+the same synchronous placement mechanism. Precision is BF16 in this stage.
+
+Select each agent's **Modelo** in the flow inspector and save a version.
+**Modelo da conversa** uses the run's selected model. Existing flow versions
+use that default. The service advertises every registered ID through
+`/v1/models` and accepts it in the existing chat API.
+
+CPU master weights are cached by checkpoint/revision/precision. Aliases
+with identical configurations share them. GPU replicas reuse those weights
+and the Step 2 staging mechanism. A generation holds a residency lease
+until its kernels finish. The shared admission budget includes retained
+weights, each GPU placement's staging/KV/workspace reserve, CPU request
+workspace and loading headroom. Process RSS includes additional runtime
+memory and is sampled separately.
+
+`on-demand` retains the current model on the GPU and releases other GPU
+replicas on a switch. `lru` evicts the least recently used idle model.
+`lfu` evicts the least frequently used model, breaking ties by recency.
+`cost` retains models according to request count times bytes required to
+restore their weights. Host cache eviction follows the selected policy
+with recency for `on-demand`. CPU weights stay cached while RAM permits.
+
+Registry request metrics include switch latency, GPU/host hits and misses,
+disk loads, evictions, measured placement H2D bytes and blocking copy time,
+plus per-token offload transfers and memory samples. Per-agent metrics are
+also included in the existing Django profiling output.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.residency --registry data/inference/multi-models.json --output data/inference/residency-run
+```
+
+Supply the same local registry for every policy. The runner warms each
+model, starts the measured access sequence with an empty GPU cache and
+warm CPU weights, and runs each policy in its own process. It verifies
+identical outputs and token counts across policies. It then compares
+the frozen 3B single-model backend with static 3B routing and 7B
+specialists through isolated Django submission and worker execution.
+A third workflow configuration uses the 0.5B router, 3B code/writing agents
+and 7B math/data agents.
+Use `--workflow-tasks 33` for all available workflow fixtures.
+
 ### LM Studio ou Bionic
 
 Baixe o instalador na [página oficial do LM Studio](https://lmstudio.ai/download).

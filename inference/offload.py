@@ -34,6 +34,8 @@ class LayerPlacement:
 
 @dataclass
 class CopyStats:
+    placement_h2d_bytes: int = 0
+    placement_h2d_ms: float = 0
     weight_h2d_bytes: int = 0
     weight_h2d_ms: float = 0
     activation_h2d_bytes: int = 0
@@ -62,7 +64,7 @@ class OffloadState:
                 "admitted_host_bytes": self.host_required_bytes, "admitted_gpu_bytes": self.gpu_required_bytes}
 
 
-def plan(model, config, options, gpu, context):
+def plan(model, config, options, gpu, context, host_available_bytes=None):
     layers = model.model.layers
     sizes = [sum(p.numel() * 2 for p in layer.parameters()) for layer in layers]
     total = sum(p.numel() * 2 for p in model.parameters())
@@ -74,7 +76,8 @@ def plan(model, config, options, gpu, context):
         raise ValueError("The Accelerate reference executes every layer on CUDA.")
     memory = psutil.virtual_memory()
     host_budget = options.host_budget_bytes if options.host_budget_bytes is not None else memory.available
-    if not 0 < host_budget <= memory.available:
+    available = memory.available if host_available_bytes is None else host_available_bytes
+    if not 0 < host_budget <= available:
         raise CapacityError("Host memory budget must be positive and fit currently available RAM.")
     host = DeviceBudget("cpu", memory.total, host_budget)
     kv = 2 * 2 * config.num_key_value_heads * (config.hidden_size // config.num_attention_heads) * context
@@ -118,7 +121,7 @@ class PlacedLayer(torch.nn.Module):
         self.output_device = output_device
         self.staging = staging
         self.state = state
-        self.attention_type = block.attention_type
+        self.attention_type = getattr(block, "attention_type", "full_attention")
 
     def move(self, value, device):
         if isinstance(value, tuple):
@@ -156,50 +159,92 @@ class PlacedLayer(torch.nn.Module):
         return torch.func.functional_call(self.block, self.staging, (hidden_states,), kwargs)
 
 
-def load_offloaded(source, revision, gpu, context, options):
+def checkpoint_directory(source, revision):
     directory = Path(source)
-    config = AutoConfig.from_pretrained(source, revision=revision, trust_remote_code=False)
-    if config.model_type != "qwen2":
-        raise ValueError("Layer offloading currently supports Qwen2 checkpoints.")
-    with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
-    model.tie_weights()
-    state = plan(model, config, options, gpu, min(context, config.max_position_embeddings))
     if not directory.is_dir():
         directory = Path(snapshot_download(source, revision=revision, allow_patterns=[
             "generation_config.json", "model*.safetensors", "model.safetensors.index.json",
         ]))
+    return directory
+
+
+def checkpoint_tensors(directory):
+    index = directory / "model.safetensors.index.json"
+    shards = (sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
+              if index.is_file() else ["model.safetensors"])
+    for filename in shards:
+        if Path(filename).name != filename:
+            raise ValueError("Expected checkpoint shards in the checkpoint directory.")
+        with safe_open(directory / filename, framework="pt", device="cpu") as archive:
+            for name in archive.keys():
+                tensor = archive.get_tensor(name)
+                if tensor.dtype != torch.bfloat16:
+                    raise ValueError(f"Expected BF16 weight {name}")
+                yield name, tensor
+
+
+def load_cpu_model(source, revision, config):
+    directory = checkpoint_directory(source, revision)
+    with init_empty_weights(include_buffers=False):
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
+    model.tie_weights()
+    for name, tensor in checkpoint_tensors(directory):
+        set_module_tensor_to_device(model, name, "cpu", value=tensor.clone())
+    model.tie_weights()
+    if any(p.is_meta for p in model.parameters()):
+        raise ValueError("Incomplete checkpoint: some weights were not loaded.")
+    model.generation_config = GenerationConfig.from_pretrained(directory)
+    return model.eval()
+
+
+def load_offloaded(source, revision, gpu, context, options, host_model=None):
+    directory = Path(source)
+    config = host_model.config if host_model is not None else AutoConfig.from_pretrained(
+        source, revision=revision, trust_remote_code=False)
+    if config.model_type not in {"qwen2", "llama"}:
+        raise ValueError("Layer offloading supports Qwen2 and Llama decoder architectures.")
+    with init_empty_weights(include_buffers=False):
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
+    model.tie_weights()
+    state = plan(model, config, options, gpu, min(context, config.max_position_embeddings),
+                 host_available_bytes=options.host_budget_bytes if host_model is not None else None)
+    if host_model is None:
+        directory = checkpoint_directory(source, revision)
     device = torch.device(gpu.device_id)
     device_map = {"model.embed_tokens": gpu.device_id, "model.norm": gpu.device_id,
                   "model.rotary_emb": gpu.device_id, "lm_head": gpu.device_id}
     for layer in state.layers:
         device_map[f"model.layers.{layer.index}"] = layer.weight_device
 
-    # Read one tensor at a time. Even the untied 7B head never requires a
-    # temporary full-model allocation on either device.
-    index = directory / "model.safetensors.index.json"
-    shards = (sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
-              if index.is_file() else ["model.safetensors"])
-    for name in shards:
-        if Path(name).name != name:
-            raise ValueError("Expected checkpoint shards in the checkpoint directory.")
-        shard = directory / name
-        with safe_open(shard, framework="pt", device="cpu") as archive:
-            for name in archive.keys():
-                module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
-                target = device_map[module]
-                tensor = archive.get_tensor(name)
-                if tensor.dtype != torch.bfloat16:
-                    raise ValueError(f"Expected BF16 weight {name}")
-                if target == "cpu":
-                    tensor = tensor.clone()
-                set_module_tensor_to_device(model, name, target, value=tensor)
-                del tensor
+    if host_model is not None:
+        copied = {}
+        for name, tensor in host_model.named_parameters(remove_duplicate=False):
+            module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
+            target = device_map[module]
+            identity = (tensor.data_ptr(), target)
+            if identity not in copied:
+                if target != "cpu":
+                    started = perf_counter()
+                    copied[identity] = tensor.to(target)
+                    state.copies.placement_h2d_ms += (perf_counter() - started) * 1000
+                    state.copies.placement_h2d_bytes += tensor.nbytes
+                else:
+                    copied[identity] = tensor
+            set_module_tensor_to_device(model, name, target, value=copied[identity])
+    else:
+        # Materialize one checkpoint tensor at a time.
+        for name, tensor in checkpoint_tensors(directory):
+            module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
+            target = device_map[module]
+            if target == "cpu":
+                tensor = tensor.clone()
+            set_module_tensor_to_device(model, name, target, value=tensor)
     model.tie_weights()
     if any(p.is_meta for p in model.parameters()):
         raise ValueError("Incomplete checkpoint: some weights were not loaded.")
     model.model.rotary_emb.to(device)
-    model.generation_config = GenerationConfig.from_pretrained(directory)
+    model.generation_config = (host_model.generation_config if host_model is not None
+                               else GenerationConfig.from_pretrained(directory))
     if options.accelerate_reference:
         model = dispatch_model(model, device_map, main_device=gpu.device_id, skip_keys=["past_key_values"])
     else:

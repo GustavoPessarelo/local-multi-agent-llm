@@ -87,26 +87,7 @@ class PyTorchBackend:
     def load(self):
         if self.model is not None:
             return
-        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
-            raise RuntimeError("A CUDA GPU with native BF16 support is required.")
-        props = torch.cuda.get_device_properties(self.device)
-        free, total = torch.cuda.mem_get_info(self.device)
-        reserve = 512 * 1024**2
-        available = free - reserve
-        budget = self.requested_budget if self.requested_budget is not None else min(10 * 1024**3, available)
-        if not 0 < budget <= available:
-            raise CapacityError(f"GPU budget must be between 1 and {available} bytes on {self.device}.")
-        self.placement = ModelPlacement(self.key, (DeviceBudget(str(self.device), total, budget),))
-        self.gpu_name = props.name
-        self.compute_capability = [props.major, props.minor]
-        try:
-            pynvml.nvmlInit()
-            self.nvml_initialized = True
-            self.nvml_device = pynvml.nvmlDeviceGetHandleByUUID(str(props.uuid))
-        except (AttributeError, pynvml.NVMLError):
-            self.nvml_device = None
-        torch.cuda.set_per_process_memory_fraction(budget / total, self.device)
-        torch.cuda.reset_peak_memory_stats(self.device)
+        self.initialize_device()
         started = perf_counter()
         try:
             with MemorySampler(self._device_used) as memory:
@@ -135,6 +116,28 @@ class PyTorchBackend:
         except BaseException:
             self.unload()
             raise
+
+    def initialize_device(self):
+        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+            raise RuntimeError("A CUDA GPU with native BF16 support is required.")
+        props = torch.cuda.get_device_properties(self.device)
+        free, total = torch.cuda.mem_get_info(self.device)
+        reserve = 512 * 1024**2
+        available = free - reserve
+        budget = self.requested_budget if self.requested_budget is not None else min(10 * 1024**3, available)
+        if not 0 < budget <= available:
+            raise CapacityError(f"GPU budget must be between 1 and {available} bytes on {self.device}.")
+        self.placement = ModelPlacement(self.key, (DeviceBudget(str(self.device), total, budget),))
+        self.gpu_name = props.name
+        self.compute_capability = [props.major, props.minor]
+        try:
+            pynvml.nvmlInit()
+            self.nvml_initialized = True
+            self.nvml_device = pynvml.nvmlDeviceGetHandleByUUID(str(props.uuid))
+        except (AttributeError, pynvml.NVMLError):
+            self.nvml_device = None
+        torch.cuda.set_per_process_memory_fraction(budget / total, self.device)
+        torch.cuda.reset_peak_memory_stats(self.device)
 
     def unload(self):
         self.model = self.tokenizer = self.offload_state = None

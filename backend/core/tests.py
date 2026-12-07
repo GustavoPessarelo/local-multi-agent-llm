@@ -51,6 +51,39 @@ class ToolExecutionTests(TestCase):
 
 
 class ApiWorkflowTests(TestCase):
+    def test_per_agent_models_survive_versioning_and_reach_the_client(self):
+        project = Project.objects.create(name="Models")
+        graph = validate_graph({
+            "rootId": "router",
+            "nodes": [
+                {"id": "router", "name": "Router", "model": "router-small"},
+                {"id": "specialist", "name": "Specialist", "model": "specialist-large"},
+                {"id": "reviewer", "name": "Reviewer"},
+            ],
+            "edges": [{"source": "router", "target": "specialist"}, {"source": "specialist", "target": "reviewer"}],
+        })
+        flow = Flow.objects.create(project=project, name="Models", active_version=1)
+        version = FlowVersion.objects.create(flow=flow, version=1, graph=graph)
+        conversation = project.conversations.create(title="Models")
+        message = Message.objects.create(conversation=conversation, role="user", content="17 times 19")
+        run = ChatRun.objects.create(conversation=conversation, user_message=message,
+                                    flow_version=version, model="default")
+        responses = [iter(["DELEGATE specialist\n17 times 19"]),
+                     iter(["DELEGATE reviewer\n323"]), iter(["FINAL\n323"])]
+        with patch("core.runtime.stream_chat", side_effect=responses) as stream:
+            with patch("core.runtime.memory_context", return_value=""):
+                execute_chat_run(run.id)
+        self.assertEqual([call.args[0] for call in stream.call_args_list],
+                         ["router-small", "specialist-large", "default"])
+        self.assertEqual(stream.call_args_list[0].kwargs["successors"],
+                         [{"agent_id": "specialist", "model": "specialist-large"}])
+        run.refresh_from_db()
+        self.assertEqual(run.output, "323")
+        saved = self.client.post(f"/api/flows/{flow.id}/versions", json.dumps({"graph": graph}),
+                                 content_type="application/json")
+        self.assertEqual(saved.status_code, 201)
+        self.assertEqual(saved.json()["version"]["graph"]["nodes"][0]["model"], "router-small")
+
     def test_demo_seed_creates_four_idempotent_flows(self):
         call_command("seed_demo_flow", verbosity=0)
         call_command("seed_demo_flow", verbosity=0)
