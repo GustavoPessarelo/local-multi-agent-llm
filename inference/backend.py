@@ -5,6 +5,8 @@ from typing import Callable, Protocol
 
 BASELINE_MODEL = "Qwen/Qwen2.5-3B-Instruct"
 BASELINE_REVISION = "aa8e72537993ba99e69dfaafa59ed015b17504d1"
+LARGE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+LARGE_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
 
 
 @dataclass(frozen=True)

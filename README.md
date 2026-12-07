@@ -144,6 +144,46 @@ Use `--metrics` para selecionar outro arquivo JSONL.
 .\.venv-inference\Scripts\python.exe -m experiments.pytorch_baseline --metrics data/inference/replay.jsonl
 ```
 
+### CPU and RAM offloading
+
+Run one server on port 1235. Select the checkpoint and memory budgets at startup.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m inference.server --model-size 7b --gpu-budget-mib 8192 --host-budget-mib 16384 --offload-ratio 0.6
+```
+
+Select `Qwen/Qwen2.5-7B-Instruct` in Studio, or set it as
+`LOCAL_LLM_DEFAULT_MODEL` in Django. The API and browser addresses are the
+same as for the 3B model. Use `--checkpoint-dir` to supply the corresponding
+local BF16 safetensors checkpoint.
+
+`--offload-ratio` sets the minimum fraction of decoder layers whose weights
+reside in RAM. Placement includes any selected CPU layers first, then takes
+layers from the end of the decoder until the ratio and GPU budget fit.
+Use `--offload-ratio 0` for budget-driven placement on the 3B checkpoint.
+For example, `--model-size 3b --offload-ratio 0.25 --cpu-layers 32 33 34 35`
+executes four layers on the CPU and streams the remaining RAM-resident layers
+through one GPU staging block. Each layer keeps its request-local KV on its
+execution device. Embeddings, final norm and output head reside on the GPU.
+
+Admission accounts for unique BF16 weights, staging space, the KV cache at
+the context limit and workspace headroom. The GPU allocator also enforces
+the configured cap. The host budget covers model-managed memory. Process
+RSS and total system RAM usage are sampled independently. Inspect `/health`
+for the layer map and request JSONL for blocking weight and activation copy
+times and bytes.
+
+For a matched comparison, stop the inference server and run the following
+from the repository root. Use a fresh output directory for each experiment.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.offload --small data/checkpoints/qwen2.5-3b-aa8e725 --large data/checkpoints/qwen2.5-7b-a09a354 --django-python .venv314/Scripts/python.exe --output data/inference/offload-run
+```
+
+The runner compares 3B placement with the GPU baseline and 7B placement with
+Accelerate, then submits the same seeded tasks through the Django worker.
+`--workflow-tasks 33` selects the full Step 1 workflow suite.
+
 ### LM Studio ou Bionic
 
 Baixe o instalador na [página oficial do LM Studio](https://lmstudio.ai/download).

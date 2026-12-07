@@ -12,6 +12,7 @@ from .backend import (
     CapacityError, DeviceBudget, GenerationOptions, GenerationResult, ModelKey, ModelPlacement, RequestTrace,
 )
 from .telemetry import MemorySampler, elapsed_ms, record_metrics
+from .offload import CopyStats, OffloadOptions, load_offloaded
 
 
 class ChatTextStreamer:
@@ -69,7 +70,7 @@ class PyTorchBackend:
 
     def __init__(
         self, model: ModelKey, source: str, context_limit: int, default_max_tokens: int,
-        budget_bytes: int | None = None, metrics_path: Path | None = None,
+        budget_bytes: int | None = None, metrics_path: Path | None = None, offload: OffloadOptions | None = None,
     ):
         self.key = model
         self.model_id = model.checkpoint
@@ -78,6 +79,8 @@ class PyTorchBackend:
         self.default_max_tokens = default_max_tokens
         self.requested_budget = budget_bytes
         self.metrics_path = metrics_path
+        self.offload_options = offload
+        self.offload_state = None
         self.model = self.tokenizer = self.placement = self.nvml_device = None
         self.nvml_initialized = False
 
@@ -109,12 +112,18 @@ class PyTorchBackend:
             with MemorySampler(self._device_used) as memory:
                 kwargs = {"revision": self.key.revision, "trust_remote_code": False}
                 self.tokenizer = AutoTokenizer.from_pretrained(self.source, **kwargs)
-                self.model = AutoModelForCausalLM.from_pretrained(
-                    self.source, **kwargs, dtype=torch.bfloat16, device_map={"": str(self.device)},
-                    attn_implementation=self.attention, use_safetensors=True,
-                ).eval()
-                if not all(p.device == self.device and p.dtype == torch.bfloat16 for p in self.model.parameters()):
-                    raise RuntimeError("Expected all model parameters on cuda:0 in BF16.")
+                if self.offload_options is None:
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        self.source, **kwargs, dtype=torch.bfloat16, device_map={"": str(self.device)},
+                        attn_implementation=self.attention, use_safetensors=True,
+                    ).eval()
+                    if not all(p.device == self.device and p.dtype == torch.bfloat16 for p in self.model.parameters()):
+                        raise RuntimeError("Expected all model parameters on cuda:0 in BF16.")
+                else:
+                    self.model, self.offload_state = load_offloaded(
+                        self.source, self.key.revision, self.placement.devices[0], self.context_limit, self.offload_options,
+                    )
+                    self.placement = ModelPlacement(self.key, (*self.placement.devices, self.offload_state.host))
                 self.context_limit = min(self.context_limit, self.model.config.max_position_embeddings)
                 eos = self.model.generation_config.eos_token_id
                 self.eos_ids = set(eos if isinstance(eos, list) else [eos])
@@ -128,7 +137,7 @@ class PyTorchBackend:
             raise
 
     def unload(self):
-        self.model = self.tokenizer = None
+        self.model = self.tokenizer = self.offload_state = None
         torch.cuda.empty_cache()
         if self.nvml_initialized:
             pynvml.nvmlShutdown()
@@ -137,6 +146,7 @@ class PyTorchBackend:
 
     def capabilities(self):
         return {
+            **({"offload": self.offload_state.describe()} if self.offload_state else {}),
             "backend": "pytorch", "model": asdict(self.key), "devices": [asdict(item) for item in self.placement.devices],
             "gpu": self.gpu_name, "compute_capability": self.compute_capability, "attention": self.attention,
             "context_limit": self.context_limit, "default_max_tokens": self.default_max_tokens,
@@ -207,6 +217,8 @@ class PyTorchBackend:
                  cancelled: Event, emit=None) -> GenerationResult:
         started = perf_counter()
         torch.cuda.reset_peak_memory_stats(self.device)
+        if self.offload_state:
+            self.offload_state.copies = CopyStats()
         token_ids = []
         first = last = None
         prefill_ms = decode_ms = 0.0
@@ -251,6 +263,8 @@ class PyTorchBackend:
                 reason = "cancelled"
             duration = elapsed_ms(started, last) if last is not None else 0
             metrics = {
+                **(asdict(self.offload_state.copies) if self.offload_state and not self.offload_state.reference else {}),
+                **({"placement": self.offload_state.describe()} if self.offload_state else {}),
                 "request_id": trace.request_id, "run_id": trace.run_id, "agent_id": trace.agent_id,
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,
                 "temperature": options.temperature, "top_p": options.top_p, "seed": options.seed,

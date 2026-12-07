@@ -73,7 +73,7 @@ def fixture_graph(branch):
     }
 
 
-def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url):
+def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url, model=MODEL):
     from django.conf import settings
     from django.core.management import call_command
     from django.test import Client
@@ -106,12 +106,12 @@ def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url):
     rows = []
     with metrics.open("a", encoding="utf-8") as log, override_settings(
         TESTING=True, DATA_ROOT=root, PROFILING_ROOT=root / "profiles", LOCAL_LLM_BASE_URL=base_url,
-        LOCAL_EMBEDDING_BASE_URL=embeddings_url, LOCAL_LLM_DEFAULT_MODEL=MODEL, LOCAL_LLM_SEED=SEED,
+        LOCAL_EMBEDDING_BASE_URL=embeddings_url, LOCAL_LLM_DEFAULT_MODEL=model, LOCAL_LLM_SEED=SEED,
     ):
         detected = client.get("/api/models").json()
-        if MODEL not in [item["id"] for item in detected.get("data", [])]:
-            raise RuntimeError(f"The inference service is not serving {MODEL}.")
-        complete(MODEL, [{"role": "user", "content": "Responda somente OK."}])
+        if model not in [item["id"] for item in detected.get("data", [])]:
+            raise RuntimeError(f"The inference service is not serving {model}.")
+        complete(model, [{"role": "user", "content": "Responda somente OK."}])
         workload_started = perf_counter()
         for index, task in enumerate(tasks_to_run, 1):
             project = Project.objects.create(name=f"Baseline {index}")
@@ -188,6 +188,7 @@ def run_suite(root, tasks_to_run, metrics, base_url, embeddings_url):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://127.0.0.1:1235/v1")
     parser.add_argument("--embeddings-url", default="", help="Optional loopback embedding service")
     parser.add_argument("--metrics", type=Path, default=ROOT / "data/inference/workflows.jsonl")
@@ -204,7 +205,7 @@ def main():
     django.setup()
     args.metrics.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.metrics.parent, prefix="workflow-") as temp:
-        run_suite(Path(temp), list(tasks())[:args.limit], args.metrics, args.base_url, args.embeddings_url)
+        run_suite(Path(temp), list(tasks())[:args.limit], args.metrics, args.base_url, args.embeddings_url, args.model)
 
 
 if __name__ == "__main__":

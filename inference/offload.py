@@ -1,0 +1,217 @@
+"""Synchronous BF16 decoder placement for the Qwen2 architecture."""
+import json
+from dataclasses import asdict, dataclass, field
+from math import ceil
+from pathlib import Path
+from time import perf_counter
+
+import psutil
+import torch
+from accelerate import dispatch_model, init_empty_weights
+from accelerate.utils import set_module_tensor_to_device
+from huggingface_hub import snapshot_download
+from safetensors import safe_open
+from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig
+
+from .backend import CapacityError, DeviceBudget
+
+
+@dataclass(frozen=True)
+class OffloadOptions:
+    ratio: float = 0
+    cpu_layers: tuple[int, ...] = ()
+    host_budget_bytes: int | None = None
+    accelerate_reference: bool = False
+
+
+@dataclass(frozen=True)
+class LayerPlacement:
+    index: int
+    weight_device: str
+    execution_device: str
+    weight_bytes: int
+
+
+@dataclass
+class CopyStats:
+    weight_h2d_bytes: int = 0
+    weight_h2d_ms: float = 0
+    activation_h2d_bytes: int = 0
+    activation_h2d_ms: float = 0
+    activation_d2h_bytes: int = 0
+    activation_d2h_ms: float = 0
+
+
+@dataclass
+class OffloadState:
+    host: DeviceBudget
+    layers: list[LayerPlacement]
+    resident_gpu_bytes: int
+    resident_host_bytes: int
+    staging_bytes: int
+    reference: bool
+    host_required_bytes: int
+    gpu_required_bytes: int
+    copies: CopyStats = field(default_factory=CopyStats)
+
+    def describe(self):
+        return {"implementation": "accelerate" if self.reference else "synchronous",
+                "layers": [asdict(layer) for layer in self.layers],
+                "gpu_weight_bytes": self.resident_gpu_bytes, "host_weight_bytes": self.resident_host_bytes,
+                "staging_weight_bytes": self.staging_bytes,
+                "admitted_host_bytes": self.host_required_bytes, "admitted_gpu_bytes": self.gpu_required_bytes}
+
+
+def plan(model, config, options, gpu, context):
+    layers = model.model.layers
+    sizes = [sum(p.numel() * 2 for p in layer.parameters()) for layer in layers]
+    total = sum(p.numel() * 2 for p in model.parameters())
+    largest_tensor = max(p.numel() * 2 for p in model.parameters())
+    cpu = set(options.cpu_layers)
+    if not 0 <= options.ratio <= 1 or any(i < 0 or i >= len(layers) for i in cpu):
+        raise ValueError("Expected a ratio in [0, 1] and valid zero-based CPU layer indices.")
+    if cpu and options.accelerate_reference:
+        raise ValueError("The Accelerate reference executes every layer on CUDA.")
+    memory = psutil.virtual_memory()
+    host_budget = options.host_budget_bytes if options.host_budget_bytes is not None else memory.available
+    if not 0 < host_budget <= memory.available:
+        raise CapacityError("Host memory budget must be positive and fit currently available RAM.")
+    host = DeviceBudget("cpu", memory.total, host_budget)
+    kv = 2 * 2 * config.num_key_value_heads * (config.hidden_size // config.num_attention_heads) * context
+    reserve = 256 * 1024**2
+    # Allow a full CPU prefill, including the unfused SDPA fallback. Only
+    # one decoder layer's transient activations are live at a time.
+    mlp = 4 * context * config.intermediate_size * 2
+    cpu_workspace = 0
+    if cpu:
+        attention = 2 * config.num_attention_heads * context**2 * 4
+        cpu_workspace = max(mlp, attention)
+    offloaded = set(cpu)
+    for count in range(len(layers) + 1):
+        if count:
+            offloaded.add(len(layers) - count)
+        host_weights = sum(sizes[i] for i in offloaded)
+        resident = total - host_weights
+        staging = max((sizes[i] for i in offloaded - cpu), default=0)
+        if len(offloaded) < ceil(options.ratio * len(layers)):
+            continue
+        gpu_workspace = max(reserve, mlp) if len(cpu) < len(layers) else reserve
+        gpu_required = resident + staging + kv * (len(layers) - len(cpu)) + gpu_workspace
+        if gpu_required > gpu.budget_bytes:
+            continue
+        host_required = host_weights + max(largest_tensor, kv * len(cpu) + cpu_workspace) + reserve
+        if host_required > host_budget:
+            raise CapacityError("Host budget cannot hold the admitted CPU weights, KV and workspace reserve.")
+        placement = [LayerPlacement(i, "cpu" if i in offloaded else gpu.device_id,
+                                    "cpu" if i in cpu else gpu.device_id, size) for i, size in enumerate(sizes)]
+        return OffloadState(host, placement, resident, host_weights, staging, options.accelerate_reference,
+                            host_required, gpu_required)
+    raise CapacityError("GPU budget cannot hold embeddings, output head, staging layer, KV and workspace reserve.")
+
+
+class PlacedLayer(torch.nn.Module):
+    def __init__(self, block, placement, gpu, output_device, staging, state):
+        super().__init__()
+        self.block = block
+        self.placement = placement
+        self.gpu = gpu
+        self.output_device = output_device
+        self.staging = staging
+        self.state = state
+        self.attention_type = block.attention_type
+
+    def move(self, value, device):
+        if isinstance(value, tuple):
+            return tuple(self.move(item, device) for item in value)
+        if not isinstance(value, torch.Tensor) or value.device == device:
+            return value
+        torch.cuda.synchronize(self.gpu)
+        started = perf_counter()
+        result = value.to(device)
+        ms = (perf_counter() - started) * 1000
+        size = value.numel() * value.element_size()
+        stats = self.state.copies
+        if device.type == "cpu":
+            stats.activation_d2h_ms += ms
+            stats.activation_d2h_bytes += size
+        else:
+            stats.activation_h2d_ms += ms
+            stats.activation_h2d_bytes += size
+        return result
+
+    def forward(self, hidden_states, **kwargs):
+        if self.placement.execution_device == "cpu":
+            cpu = torch.device("cpu")
+            kwargs = {key: self.move(value, cpu) for key, value in kwargs.items()}
+            hidden = self.block(self.move(hidden_states, cpu), **kwargs)
+            return self.move(hidden, self.output_device)
+        # The slot is shared by all streamed layers. Finish its previous use
+        # before timing the blocking copies and rebinding this layer's weights.
+        torch.cuda.synchronize(self.gpu)
+        started = perf_counter()
+        for name, weight in self.block.named_parameters():
+            self.staging[name].copy_(weight)
+            self.state.copies.weight_h2d_bytes += weight.nbytes
+        self.state.copies.weight_h2d_ms += (perf_counter() - started) * 1000
+        return torch.func.functional_call(self.block, self.staging, (hidden_states,), kwargs)
+
+
+def load_offloaded(source, revision, gpu, context, options):
+    directory = Path(source)
+    config = AutoConfig.from_pretrained(source, revision=revision, trust_remote_code=False)
+    if config.model_type != "qwen2":
+        raise ValueError("Layer offloading currently supports Qwen2 checkpoints.")
+    with init_empty_weights(include_buffers=False):
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
+    model.tie_weights()
+    state = plan(model, config, options, gpu, min(context, config.max_position_embeddings))
+    if not directory.is_dir():
+        directory = Path(snapshot_download(source, revision=revision, allow_patterns=[
+            "generation_config.json", "model*.safetensors", "model.safetensors.index.json",
+        ]))
+    device = torch.device(gpu.device_id)
+    device_map = {"model.embed_tokens": gpu.device_id, "model.norm": gpu.device_id,
+                  "model.rotary_emb": gpu.device_id, "lm_head": gpu.device_id}
+    for layer in state.layers:
+        device_map[f"model.layers.{layer.index}"] = layer.weight_device
+
+    # Read one tensor at a time. Even the untied 7B head never requires a
+    # temporary full-model allocation on either device.
+    index = directory / "model.safetensors.index.json"
+    shards = (sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
+              if index.is_file() else ["model.safetensors"])
+    for name in shards:
+        if Path(name).name != name:
+            raise ValueError("Expected checkpoint shards in the checkpoint directory.")
+        shard = directory / name
+        with safe_open(shard, framework="pt", device="cpu") as archive:
+            for name in archive.keys():
+                module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
+                target = device_map[module]
+                tensor = archive.get_tensor(name)
+                if tensor.dtype != torch.bfloat16:
+                    raise ValueError(f"Expected BF16 weight {name}")
+                if target == "cpu":
+                    tensor = tensor.clone()
+                set_module_tensor_to_device(model, name, target, value=tensor)
+                del tensor
+    model.tie_weights()
+    if any(p.is_meta for p in model.parameters()):
+        raise ValueError("Incomplete checkpoint: some weights were not loaded.")
+    model.model.rotary_emb.to(device)
+    model.generation_config = GenerationConfig.from_pretrained(directory)
+    if options.accelerate_reference:
+        model = dispatch_model(model, device_map, main_device=gpu.device_id, skip_keys=["past_key_values"])
+    else:
+        staging = {}
+        for placement in state.layers:
+            if placement.weight_device != "cpu":
+                continue
+            index = placement.index
+            block = model.model.layers[index]
+            if placement.execution_device != "cpu" and not staging:
+                staging = {k: torch.empty_like(p, device=device) for k, p in block.named_parameters()}
+            next_cpu = index + 1 < len(state.layers) and state.layers[index + 1].execution_device == "cpu"
+            output_device = torch.device("cpu") if next_cpu else device
+            model.model.layers[index] = PlacedLayer(block, placement, device, output_device, staging, state)
+    return model.eval(), state

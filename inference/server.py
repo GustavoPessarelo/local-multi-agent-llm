@@ -18,7 +18,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .backend import (
-    BASELINE_MODEL, BASELINE_REVISION, CapacityError, GenerationOptions, InferenceBackend, ModelKey, RequestTrace,
+    BASELINE_MODEL, BASELINE_REVISION, LARGE_MODEL, LARGE_REVISION,
+    CapacityError, GenerationOptions, InferenceBackend, ModelKey, RequestTrace,
 )
 
 
@@ -255,6 +256,11 @@ def create_app(backend: InferenceBackend) -> FastAPI:
 
 def baseline_args(parser):
     parser.add_argument("--checkpoint-dir", default=os.getenv("INFERENCE_CHECKPOINT_DIR"))
+    parser.add_argument("--model-size", choices=("3b", "7b"), default="3b")
+    parser.add_argument("--host-budget-mib", type=int)
+    parser.add_argument("--offload-ratio", type=float, help="Minimum fraction of decoder layers resident in RAM")
+    parser.add_argument("--cpu-layers", nargs="+", type=int, default=[], help="Zero-based decoder indices")
+    parser.add_argument("--accelerate-reference", action="store_true")
     parser.add_argument("--context-limit", type=int, default=4096)
     parser.add_argument("--gpu-budget-mib", type=int, default=None)
     parser.add_argument("--metrics", type=Path, default=Path("data/inference/metrics.jsonl"))
@@ -265,11 +271,28 @@ def baseline_backend(args):
 
     if args.context_limit < 2:
         raise ValueError("Context limit must be at least 2.")
-    if args.checkpoint_dir and not Path(args.checkpoint_dir).is_dir():
-        raise ValueError("--checkpoint-dir must point to a local checkpoint directory.")
+    model, revision = BASELINE_MODEL, BASELINE_REVISION
+    if args.model_size == "7b":
+        model, revision = LARGE_MODEL, LARGE_REVISION
+    if args.checkpoint_dir:
+        config_path = Path(args.checkpoint_dir) / "config.json"
+        if not config_path.is_file():
+            raise ValueError("--checkpoint-dir must contain the model config.json.")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        expected_shape = (36, 2048) if args.model_size == "3b" else (28, 3584)
+        shape = (config.get("num_hidden_layers"), config.get("hidden_size"))
+        if config.get("model_type") != "qwen2" or shape != expected_shape:
+            raise ValueError(f"Local checkpoint does not match the selected {model} architecture.")
+    options = None
+    if (args.model_size == "7b" or args.offload_ratio is not None or args.cpu_layers
+            or args.host_budget_mib is not None or args.accelerate_reference):
+        from .offload import OffloadOptions
+        options = OffloadOptions(args.offload_ratio or 0, tuple(args.cpu_layers),
+                                 None if args.host_budget_mib is None else args.host_budget_mib * 1024**2,
+                                 args.accelerate_reference)
     return PyTorchBackend(
-        ModelKey(BASELINE_MODEL, BASELINE_REVISION, "bfloat16"), args.checkpoint_dir or BASELINE_MODEL,
-        args.context_limit, 512, args.gpu_budget_mib * 1024**2 if args.gpu_budget_mib is not None else None, args.metrics,
+        ModelKey(model, revision, "bfloat16"), args.checkpoint_dir or model,
+        args.context_limit, 512, args.gpu_budget_mib * 1024**2 if args.gpu_budget_mib is not None else None, args.metrics, options,
     )
 
 
