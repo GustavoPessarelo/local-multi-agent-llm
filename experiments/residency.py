@@ -24,8 +24,8 @@ ACCESS = [1, 1, 1, 0, 2, 0, 1, 0, 1, 2, 0, 1]
 POLICIES = ["on-demand", "lru", "lfu", "cost"]
 
 
-def start(backend, port):
-    server = uvicorn.Server(uvicorn.Config(create_app(backend), host="127.0.0.1", port=port,
+def start(backend, port, *, manage_backend=True):
+    server = uvicorn.Server(uvicorn.Config(create_app(backend, manage_backend=manage_backend), host="127.0.0.1", port=port,
                                          access_log=False, log_level="warning"))
     thread = Thread(target=server.run)
     thread.start()

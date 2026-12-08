@@ -79,6 +79,7 @@ class ApiWorkflowTests(TestCase):
                          [{"agent_id": "specialist", "model": "specialist-large", "parent_agent_id": "router", "depth": 1},
                           {"agent_id": "reviewer", "model": "default", "parent_agent_id": "specialist", "depth": 2}])
         self.assertEqual(stream.call_args_list[0].kwargs["graph_id"], str(version.id))
+        self.assertEqual(stream.call_args_list[0].kwargs["session_id"], run.conversation_id)
         self.assertTrue(stream.call_args_list[0].kwargs["route_protocol"])
         run.refresh_from_db()
         self.assertEqual(run.output, "323")

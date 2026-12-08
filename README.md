@@ -390,6 +390,111 @@ small controlled trace's variable-size residency problem exactly. Its minimum
 required H2D volume is a reference lower bound on transfer cost, rather than a
 prediction of achievable latency. It is available only in the experiment runner.
 
+### Persistent KV cache
+
+Enable prefix caching in the registry service with `--kv-cache`. The public
+OpenAI-compatible request body is unchanged. Token prefixes can be reused across
+sessions only when checkpoint, revision, BF16 precision, attention configuration,
+execution devices and zero-based positional semantics agree. Full causal Qwen2
+and Llama attention are supported; sliding-window and dynamic RoPE variants
+fall back to the existing request-local cache.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m inference.server --registry data/inference/multi-models-live.json --gpu-budget-mib 8192 --host-budget-mib 32768 --transfer-mode packed --pinned-budget-mib 12288 --prefetch-depth 1 --residency-policy graph-prefetch --kv-cache --kv-residency auto --kv-policy cost
+```
+
+Retained blocks are immutable and share compatible full token-prefix blocks.
+Every generation uses a private writable cache. Partial matches restore exactly
+the matching tokens; an exact prompt match re-evaluates its final token to obtain
+fresh next-token logits. Successfully completed requests retain only tokens
+actually consumed by the model, excluding the last generated token. Cancelled
+and failed requests do not publish their partial states.
+
+The pooled backend uses contiguous per-layer request buffers rounded to token
+blocks, eliminating the growing `torch.cat` allocation on each decode step.
+Retained blocks are gathered into these buffers for SDPA. This does not require
+a paged attention kernel. Ragged retained tail blocks have exact payload sizes;
+active buffer padding and free pool storage are measured separately.
+
+CPU snapshots borrow leases from the existing bounded pinned pool. KV copies
+use a dedicated CUDA stream with producer/readiness events. Pending buffers
+remain owned until DMA completes; restoration waits only on the required copy
+events. No device-wide synchronization is added for metrics. Retained GPU KV
+and idle pooled buffers reduce the memory available to weights and graph
+prefetch. Joint admission accounts for active KV, execution workspace and weight
+staging, and compares idle weight restoration cost with KV demotion/recomputation.
+Idle models release their request workspace reservation. Reusable KV buffers
+are credited against the next active KV reservation, avoiding a second charge
+for the same storage. Demoted GPU buffers stay charged until DMA completes.
+CPU cache capacity is included in the shared host budget through pinned leases.
+Synchronous weight configurations can use a dedicated bounded KV pinned pool.
+
+| Setting | Default |
+|---|---:|
+| `--kv-gpu-budget-mib` | 512 |
+| `--kv-host-budget-mib` | 1024 |
+| `--kv-residency` | `auto`; alternatives `gpu`, `cpu` |
+| `--kv-policy` | `cost`; alternative `lru` |
+| `--kv-block-tokens` | 128 |
+| `--kv-min-prefix-tokens` | 64; smaller matches are recomputed |
+| `--kv-pack-restores` | gather CPU-heavy prefixes through reusable pinned chunks |
+| `--kv-max-entries` | 128 |
+| `--kv-pool-budget-mib` | 256 |
+| `--kv-no-pooling` | use DynamicCache for writable request state |
+| `--kv-no-joint` | prioritize KV demotion over optional weight eviction |
+| `--attention-kernel` | `auto`; `cudnn` prefers PyTorch's cuDNN SDPA backend |
+
+KV budgets are sublimits of the existing shared memory budgets. Cache admission
+may be declined when retaining a snapshot would exceed them. The cost policy
+compares observed prefill milliseconds per token with event-measured H2D
+bandwidth and restore submission cost. Avoided computation is counted in tokens;
+avoided prefill time is explicitly an estimate. Request/profile metrics and
+`/health` expose KV hits, reused tokens, H2D/D2H volume, event timing, cache
+residency, evictions, buffer allocation/reuse and memory padding.
+
+Prefix reuse changes the shape of BF16 GEMM/attention operations. Numerical
+validation compares fresh-prefill logits and KL divergence with an independent
+native DynamicCache prefix replay; fresh-prefill logits need not be bit-identical.
+Generated tokens and functional task results are checked separately.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --repeats 2 --workflows
+.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --pressure
+$env:PYTORCH_ALLOC_CONF = "backend:cudaMallocAsync"
+.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --mode baseline --capacity
+.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --mode joint --capacity
+```
+
+The runner retains numerical references, matched 2K registry replays, shared
+prefixes, branching, multi-turn and alternating-model workloads. Separate
+capacity runs probe 2K/8K/16K/32K contexts with explicit admission failures;
+these runs allow a 2 GiB host KV sublimit within the same 32 GiB shared host cap.
+Long-context placement can differ from the original 2K placement. Completed
+mode markers preserve measurements on subsequent invocations. Ablations reuse
+CPU master weights across modes while resetting GPU residency and scheduler
+history, avoiding repeated checkpoint reads between experiments.
+The separate pressure trace uses early-distinct session prefixes, four retained
+entries, a 128 MiB GPU / 256 MiB CPU KV sublimit and alternating 3B/7B requests.
+Capacity probes prefer cuDNN SDPA and record that setting separately: this
+Windows build has no Flash Attention, and its default full-prompt GQA dispatch
+uses quadratic-memory attention. The original matched runs retain `auto`.
+Kernel preference participates in cache identity. The cuDNN preference uses
+standard PyTorch kernels with efficient/math fallbacks, without custom kernels.
+Long-context runs also use PyTorch's supported `cudaMallocAsync` allocator to
+avoid the measured large-allocation fragmentation of the native allocator.
+The per-process CUDA allocation limit remains enforced. Expandable native
+segments are unavailable in this Windows build. Allocator choice is recorded
+with each request. Use the same allocator for paired capacity comparisons.
+Django also supplies conversation IDs for cache ownership metrics. `/health`
+lists per-prefix model, session and logical byte counts; shared physical blocks
+are counted once in the global residency totals.
+For a separate packing ablation, run joint capacity probes with
+`--kv-pack-restores` in a fresh output directory. CPU-heavy layers gather into
+the existing pinned staging chunks before one H2D copy; GPU-resident portions
+are overlaid with D2D copies. Extra wire bytes from padding/overlays are recorded.
+Layers larger than a staging chunk and primarily GPU-resident layers retain the
+block restore path. Stage readiness events protect shared weight/KV transfers.
+
 ### LM Studio ou Bionic
 
 Baixe o instalador na [página oficial do LM Studio](https://lmstudio.ai/download).

@@ -20,6 +20,7 @@ from .pytorch_backend import PyTorchBackend
 from .telemetry import MemorySampler, elapsed_ms, record_metrics
 from .transfers import TransferOptions, TransferResources
 from .scheduling import GraphScheduler, SchedulerOptions
+from .kv_cache import KVCacheManager, KVOptions
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ class RegistryModel:
 
 class ModelRegistry:
     def __init__(self, specs, gpu_budget_bytes, host_budget_bytes, policy="lru", metrics_path=None, transfers=None,
-                 scheduler_options=None, oracle=None):
+                 scheduler_options=None, oracle=None, kv_options=None, attention_kernel="auto"):
         if policy not in {"on-demand", "lru", "lfu", "cost", "capacity", "graph", "graph-prefetch", "oracle"}:
             raise ValueError("Unsupported residency policy.")
         if policy == "oracle" and oracle is None:
@@ -109,6 +110,11 @@ class ModelRegistry:
         self.maintenance_timer = None
         self.timer_guard = Lock()
         self.closed = False
+        self.kv_options = kv_options or KVOptions()
+        if attention_kernel not in {"auto", "cudnn"}:
+            raise ValueError("Unsupported SDPA kernel preference.")
+        self.attention_kernel = attention_kernel
+        self.kv_cache = None
         # Reservation hook for future jointly managed resources. No persistent KV state exists here.
         self.external_gpu_reserve_bytes = 0
         self.lock = RLock()
@@ -118,6 +124,15 @@ class ModelRegistry:
                          "gpu_evictions": 0, "host_evictions": 0, "disk_loads": 0}
         self.monitor = PyTorchBackend(specs[0].key, specs[0].source, 4096, 512,
                                       gpu_budget_bytes, metrics_path)
+
+    @property
+    def external_gpu_reserve_bytes(self):
+        return self._other_gpu_reserve_bytes + (self.kv_cache.gpu_bytes - self.kv_cache.reusable_admission_bytes
+                                                if self.kv_cache else 0)
+
+    @external_gpu_reserve_bytes.setter
+    def external_gpu_reserve_bytes(self, value):
+        self._other_gpu_reserve_bytes = value
 
     def load(self):
         with self.lock:
@@ -135,6 +150,8 @@ class ModelRegistry:
                     if self.transfer_options.pinned and self.transfer_options.pinned_bytes > self.host_budget_bytes:
                         raise CapacityError("Pinned pool must fit the shared host budget.")
                     self.resources = TransferResources(self.transfer_options, self.monitor.device)
+                if self.kv_options.enabled:
+                    self.kv_cache = KVCacheManager(self, self.kv_options)
                 for spec in self.specs:
                     if not spec.id or not spec.revision or spec.precision != "bfloat16":
                         raise ValueError("Each model needs an ID, pinned revision and bfloat16 precision.")
@@ -359,17 +376,56 @@ class ModelRegistry:
 
     def _make_host_room(self, entry, required, speculative=False):
         while (sum(e.weight_bytes for e in self.entries.values() if self._host_present(e))
-               + required + self._pool_host_overhead() > self.host_budget_bytes):
+               + required + self._pool_host_overhead()
+               + (self.kv_cache.pageable_host_bytes if self.kv_cache else 0) > self.host_budget_bytes):
+            if self.kv_cache and self.kv_cache.pageable_host_bytes and self.kv_cache.entries:
+                self.kv_cache.evict(self.kv_cache.victim())
+                self.kv_cache.pool.trim(0, 0, wait=True)
+                continue
             candidates = [e for e in self.entries.values() if e is not entry and e is not self.active_entry and self._host_present(e)]
             if not candidates or speculative:
                 raise CapacityError("Host memory cannot admit the requested model and workspace.")
             self._drop_host(self._victim(candidates, "host"))
 
     def _pool_host_overhead(self):
+        kv_pool = (self.kv_cache.local_pinned_pool.reserved_bytes
+                   if self.kv_cache and self.kv_cache.local_pinned_pool else 0)
         if self.resources is None:
-            return 0
+            return kv_pool
         owned = sum(e.host_layers.pinned_weight_bytes for e in self.entries.values() if e.host_layers is not None)
-        return self.resources.host_overhead_bytes - owned
+        return self.resources.host_overhead_bytes - owned + kv_pool
+
+    def _make_gpu_room(self, entry, required):
+        """Admit weights, active KV/workspace, retained KV and graph staging jointly."""
+        while (sum(e.gpu_charge for e in self.entries.values() if e is not entry) + required
+               + self.external_gpu_reserve_bytes > self.gpu_budget_bytes):
+            candidates = [e for e in self.entries.values() if e is not entry and e.backend is not None]
+            mandatory = [e for e in candidates if e.gpu_charge + required + self._other_gpu_reserve_bytes > self.gpu_budget_bytes]
+            if mandatory:
+                self._drop_gpu(self._victim(mandatory, "gpu", required))
+                continue
+            if self.kv_cache and self.kv_cache.gpu_bytes:
+                kv = self.kv_cache
+                kv.pool.trim(0, kv.options.pool_bytes, wait=True)
+                if (sum(e.gpu_charge for e in self.entries.values() if e is not entry) + required
+                        + self.external_gpu_reserve_bytes <= self.gpu_budget_bytes):
+                    break
+                victim_entry = self._victim(candidates, "gpu", required) if candidates else None
+                if kv.options.joint and victim_entry and any(b.tensor.is_cuda for b in kv.blocks.values()):
+                    prefix = kv.entries[kv.victim("gpu")]
+                    kv_bytes = kv.prefix_bytes(prefix, len(prefix.tokens))
+                    kv_penalty = min(kv.prefill_rate.get(prefix.signature, .05) * len(prefix.tokens),
+                                     2 * kv_bytes / kv.bandwidth)
+                    weight_penalty = victim_entry.gpu_restore_ms or victim_entry.gpu_restore_bytes / kv.bandwidth
+                    if weight_penalty / max(1, victim_entry.gpu_charge) < kv_penalty / max(1, kv_bytes):
+                        self._drop_gpu(victim_entry)
+                        kv.totals["joint_weight_evictions"] += 1
+                        continue
+                kv.make_gpu_room(sum(e.gpu_charge for e in self.entries.values() if e is not entry) + required)
+                continue
+            if not candidates:
+                raise CapacityError("GPU reservations cannot admit weights, KV and workspace.")
+            self._drop_gpu(self._victim(candidates, "gpu", required))
 
     def _activate(self, entry, cancelled):
         started = perf_counter()
@@ -395,12 +451,7 @@ class ModelRegistry:
             # Retained master weights plus this request's CPU workspace must fit.
             extra = host_required - entry.weight_bytes
             self._make_host_room(entry, extra)
-            while (sum(e.gpu_charge for e in self.entries.values()) + state.gpu_required_bytes
-                   + self.external_gpu_reserve_bytes > self.gpu_budget_bytes):
-                candidates = [e for e in self.entries.values() if e is not entry and e.backend is not None]
-                if not candidates:
-                    raise CapacityError("GPU reservations cannot admit this model.")
-                self._drop_gpu(self._victim(candidates, "gpu", state.gpu_required_bytes))
+            self._make_gpu_room(entry, state.gpu_required_bytes)
             partial = self.scheduler.take(entry) if self.scheduler else None
             if self.resources:
                 from .transfers import staging_configuration
@@ -442,6 +493,8 @@ class ModelRegistry:
             backend.gpu_name = self.monitor.gpu_name
             backend.compute_capability = self.monitor.compute_capability
             backend.nvml_device = self.monitor.nvml_device
+            backend.attention_kernel = self.attention_kernel
+            backend.kv_manager = self.kv_cache
             eos = backend.model.generation_config.eos_token_id
             backend.eos_ids = set(eos if isinstance(eos, list) else [eos])
             entry.backend = backend
@@ -491,27 +544,37 @@ class ModelRegistry:
                             if other.backend and other.spec.id not in desired:
                                 self._drop_gpu(other)
                     ready_started = perf_counter()
+                    if self.kv_cache:
+                        self.kv_cache.admit_request(entry, prompt, options)
                     switch = self._activate(entry, cancelled)
                     if switch is None:
                         return GenerationResult("", "cancelled", {"prompt_tokens": len(prompt), "generated_tokens": 0}, [])
+                    evictions = self.counters["gpu_evictions"]
                     pipeline = entry.backend.offload_state.pipeline
                     if pipeline:
-                        evictions = self.counters["gpu_evictions"]
-                        slots, required = pipeline.request_budget(len(prompt), options.max_tokens)
-                        while (sum(e.gpu_charge for e in self.entries.values() if e is not entry) + required
-                               + self.external_gpu_reserve_bytes > self.gpu_budget_bytes):
-                            candidates = [e for e in self.entries.values() if e is not entry and e.backend is not None]
-                            if not candidates:
-                                raise CapacityError("GPU reservations cannot admit request staging.")
-                            self._drop_gpu(self._victim(candidates, "gpu", required))
+                        padded = (min(entry.backend.context_limit, self.kv_cache.capacity(len(prompt) + options.max_tokens)) - options.max_tokens
+                                  if self.kv_cache else len(prompt))
+                        slots, required = pipeline.request_budget(padded, options.max_tokens)
+                        self._make_gpu_room(entry, required)
                         free_budget = (self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values() if e is not entry)
                                        - required - self.external_gpu_reserve_bytes)
                         self.resources.device_pool.trim(free_budget, pipeline.stage_size // 2,
                                                         max(0, slots - len(pipeline.slots)) if pipeline.options.packed else 0)
                         pipeline.resize(slots)
                         entry.gpu_charge = required
-                        switch["gpu_evictions"] += self.counters["gpu_evictions"] - evictions
-                        switch["model_switch_ms"] = elapsed_ms(ready_started)
+                    elif self.kv_cache:
+                        required = entry.backend.offload_state.gpu_required_bytes
+                        self._make_gpu_room(entry, required)
+                        entry.gpu_charge = required
+                    if self.resources:
+                        # resize() can return slots to the free pool. They are
+                        # no longer in the model's charge and must not consume
+                        # request workspace or the allocator's rounding margin.
+                        idle_budget = (self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values())
+                                       - self.external_gpu_reserve_bytes - 256 * 1024**2)
+                        self.resources.device_pool.trim(max(0, idle_budget))
+                    switch["gpu_evictions"] += self.counters["gpu_evictions"] - evictions
+                    switch["model_switch_ms"] = elapsed_ms(ready_started)
                     activation_peaks = self.monitor._allocator_stats()
                     observer = (lambda tokens, ms, done: self.scheduler.observe(entry, options, tokens, ms, done)) if self.scheduler and trace.successors else None
                     result = entry.backend.generate(prompt, options, trace, cancelled, emit, on_token=observer)
@@ -538,6 +601,15 @@ class ModelRegistry:
             finally:
                 if self.scheduler and self.scheduler.trace is trace:
                     graph_metrics = self.scheduler.finish(entry, result, cancelled.is_set() or result is None)
+                if self.kv_cache:
+                    self.kv_cache.admission_layout = None
+                    if self.kv_options.joint and result is not None and entry.backend:
+                        state = entry.backend.offload_state
+                        pipeline = state.pipeline
+                        # Idle models retain weights and live staging slots. KV,
+                        # request workspace and free KV buffers have separate owners.
+                        entry.gpu_charge = state.resident_gpu_bytes + (
+                            pipeline.stage_size * len(pipeline.slots) if pipeline else state.staging_bytes)
                 self.active_entry = None
                 gc.collect()
         result.metrics.update(memory.peaks_dict())
@@ -550,16 +622,18 @@ class ModelRegistry:
         return result
 
     def capabilities(self):
-        return {"backend": "pytorch-registry", "policy": self.policy, "models": [
+        return {"backend": "pytorch-registry", "policy": self.policy, "attention_kernel": self.attention_kernel, "models": [
             {"id": alias, "key": asdict(e.spec.key), "architecture": e.config.model_type,
              "host_resident": e.host_model is not None, "gpu_resident": e.backend is not None}
             for alias, e in self.aliases.items()],
             "devices": [asdict(self.monitor.placement.devices[0]), asdict(self.host)],
             "runtime": {"torch": torch.__version__, "cuda": torch.version.cuda,
                         "transformers": transformers.__version__, "gpu": self.monitor.gpu_name,
+                        "cuda_allocator": torch.cuda.memory.get_allocator_backend(),
                         "compute_capability": self.monitor.compute_capability},
             **({"transfer_options": asdict(self.transfer_options)} if self.transfer_options else {}),
             **({"scheduler_options": asdict(self.scheduler.options)} if self.scheduler else {}),
+            "kv_options": asdict(self.kv_options),
             "counters": dict(self.counters)}
 
     def memory_stats(self):
@@ -569,6 +643,7 @@ class ModelRegistry:
                     **(self.resources.metrics() if self.resources else {}),
                     "host_weight_bytes": sum(e.weight_bytes for e in self.entries.values() if self._host_present(e)),
                     "admitted_gpu_bytes": sum(e.gpu_charge for e in self.entries.values()),
+                    **({"kv_cache": {**self.kv_cache.metrics(include_entries=True), "totals": dict(self.kv_cache.totals)}} if self.kv_cache else {}),
                     **({"speculative_gpu_bytes": self.scheduler.allocated_bytes,
                         "graph_scheduler": dict(self.scheduler.totals)} if self.scheduler else {})}
 
@@ -581,6 +656,9 @@ class ModelRegistry:
                     self.maintenance_timer = None
             if self.scheduler:
                 self.scheduler.discard("unload")
+            if self.kv_cache:
+                self.kv_cache.close()
+                self.kv_cache = None
             self._cancel_host_prefetches(wait=True)
             if self.host_executor:
                 self.host_executor.shutdown(wait=True, cancel_futures=True)
@@ -602,7 +680,7 @@ class ModelRegistry:
 
 
 def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers=None,
-                       scheduler_options=None, oracle=None):
+                       scheduler_options=None, oracle=None, kv_options=None, attention_kernel="auto"):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     specs = []
     for row in data["models"]:
@@ -610,4 +688,5 @@ def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metric
         row["cpu_layers"] = tuple(row.get("cpu_layers", []))
         row.setdefault("source", row["checkpoint"])
         specs.append(ModelSpec(**row))
-    return ModelRegistry(specs, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers, scheduler_options, oracle)
+    return ModelRegistry(specs, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers, scheduler_options, oracle,
+                         kv_options, attention_kernel)

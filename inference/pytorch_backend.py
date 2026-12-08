@@ -7,6 +7,7 @@ import pynvml
 import torch
 import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+from torch.nn.attention import sdpa_kernel, SDPBackend
 
 from .backend import (
     CapacityError, DeviceBudget, GenerationOptions, GenerationResult, ModelKey, ModelPlacement, RequestTrace,
@@ -66,6 +67,7 @@ class ChatTextStreamer:
 
 class PyTorchBackend:
     attention = "sdpa"
+    attention_kernel = "auto"
     device = torch.device("cuda:0")
 
     def __init__(
@@ -83,6 +85,7 @@ class PyTorchBackend:
         self.offload_state = None
         self.model = self.tokenizer = self.placement = self.nvml_device = None
         self.nvml_initialized = False
+        self.kv_manager = self.kv_request = None
 
     def load(self):
         if self.model is not None:
@@ -154,6 +157,8 @@ class PyTorchBackend:
             **({"offload": self.offload_state.describe()} if self.offload_state else {}),
             "backend": "pytorch", "model": asdict(self.key), "devices": [asdict(item) for item in self.placement.devices],
             "gpu": self.gpu_name, "compute_capability": self.compute_capability, "attention": self.attention,
+            "attention_kernel": self.attention_kernel,
+            "cuda_allocator": torch.cuda.memory.get_allocator_backend(),
             "context_limit": self.context_limit, "default_max_tokens": self.default_max_tokens,
             "torch": torch.__version__, "cuda": torch.version.cuda, "transformers": transformers.__version__,
             "device_memory_source": "nvml" if self.nvml_device is not None else "cuda",
@@ -202,25 +207,37 @@ class PyTorchBackend:
             return indices.gather(-1, torch.multinomial(probs, 1, generator=generator))
         return torch.multinomial(scores.softmax(dim=-1), 1, generator=generator)
 
+    def forward_cached(self, inputs, cache):
+        if self.attention_kernel == "cudnn":
+            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH], set_priority=True):
+                return self.model(input_ids=inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
+        return self.model(input_ids=inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
+
     def tokens(self, prompt, options, cancelled):
         """Yield a token ID and its raw logits after each synchronized step."""
         generator = None
         if options.seed is not None and options.temperature:
             generator = torch.Generator(device=self.device).manual_seed(options.seed)
-        cache = DynamicCache(config=self.model.config)
+        transaction = self.kv_request
+        cache = transaction.cache if transaction else DynamicCache(config=self.model.config)
         pipeline = self.offload_state.pipeline if self.offload_state else None
         if pipeline is not None:
             pipeline.reset()
-        inputs = torch.tensor([prompt], dtype=torch.long, device=self.device)
+        reused = transaction.reused if transaction else 0
+        inputs = torch.tensor([prompt[reused:]], dtype=torch.long, device=self.device)
+        consumed = prompt[reused:]
         for _ in range(options.max_tokens):
             if cancelled.is_set():
                 return
             started = perf_counter()
-            output = self.model(input_ids=inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
+            output = self.forward_cached(inputs, cache)
             cache = output.past_key_values
+            if transaction:
+                transaction.tokens.extend(consumed)
             logits = output.logits[:, -1, :]
             inputs = self._select_token(logits, options, generator)
             token = inputs.item()
+            consumed = [token]
             if pipeline is not None:
                 pipeline.collect()
             ended = perf_counter()
@@ -240,8 +257,11 @@ class PyTorchBackend:
         status = "completed"
         streamer = ChatTextStreamer(self.tokenizer, options.stop, emit) if emit is not None or options.stop else None
         memory = MemorySampler(self._device_used)
+        kv_metrics = None
         try:
             with memory:
+                if self.kv_manager is not None and not cancelled.is_set():
+                    self.kv_request = self.kv_manager.begin(self, prompt, options, trace)
                 for token, _, step_started, last in self.tokens(prompt, options, cancelled):
                     if first is None:
                         first = last
@@ -278,6 +298,9 @@ class PyTorchBackend:
             status = "failed"
             raise
         finally:
+            if self.kv_request is not None:
+                transaction, self.kv_request = self.kv_request, None
+                kv_metrics = transaction.close(status == "completed" and not cancelled.is_set(), prefill_ms)
             if cancelled.is_set() and status != "oom":
                 status = "cancelled"
                 reason = "cancelled"
@@ -288,6 +311,9 @@ class PyTorchBackend:
                 **({"transfers": self.offload_state.pipeline.metrics()}
                    if self.offload_state and self.offload_state.pipeline else {}),
                 "request_id": trace.request_id, "run_id": trace.run_id, "agent_id": trace.agent_id,
+                "session_id": trace.session_id,
+                "attention_kernel": self.attention_kernel,
+                "cuda_allocator": torch.cuda.memory.get_allocator_backend(),
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,
                 "temperature": options.temperature, "top_p": options.top_p, "seed": options.seed,
                 "prompt_tokens": len(prompt), "generated_tokens": len(token_ids),
@@ -297,6 +323,7 @@ class PyTorchBackend:
                 "tpot_ms": elapsed_ms(first, last) / (len(token_ids) - 1) if len(token_ids) > 1 else None,
                 "generation_ms": duration,
                 "output_tokens_per_second": len(token_ids) * 1000 / duration if duration else None,
+                **({"kv_cache": kv_metrics} if kv_metrics is not None else {}),
                 **memory.peaks_dict(), **self._allocator_stats(),
             }
             record_metrics("request", metrics, self.metrics_path)

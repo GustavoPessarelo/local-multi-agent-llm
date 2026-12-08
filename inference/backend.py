@@ -47,6 +47,7 @@ class RequestTrace:
     successors: tuple[dict, ...] = ()
     graph_id: str | None = None
     route_protocol: bool = False
+    session_id: str | None = None
 
 
 @dataclass

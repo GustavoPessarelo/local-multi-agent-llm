@@ -161,6 +161,7 @@ def _stream_response(
                     [{"agent_id": target, "model": (successor_models or {}).get(target, run.model)} for target in targets]),
         graph_id=str(run.flow_version_id) if run.flow_version_id else None,
         route_protocol=bool(run.flow_version_id),
+        session_id=run.conversation_id,
         on_metrics=(lambda metrics: _record_inference(run, metrics)) if run.profiling_enabled else None,
     ):
         if not run.first_token_at:

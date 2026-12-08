@@ -22,6 +22,7 @@ from .backend import (
     CapacityError, GenerationOptions, InferenceBackend, ModelKey, RequestTrace,
 )
 from .scheduling import SchedulerOptions, validate_successors
+from .kv_cache import KVOptions
 
 
 logger = logging.getLogger("local_inference")
@@ -163,14 +164,16 @@ class RequestTiming:
         await self.app(scope, receive, send)
 
 
-def create_app(backend: InferenceBackend) -> FastAPI:
+def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
-        await anyio.to_thread.run_sync(backend.load)
+        if manage_backend:
+            await anyio.to_thread.run_sync(backend.load)
         try:
             yield
         finally:
-            await anyio.to_thread.run_sync(backend.unload)
+            if manage_backend:
+                await anyio.to_thread.run_sync(backend.unload)
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(RequestTiming)
@@ -219,7 +222,8 @@ def create_app(backend: InferenceBackend) -> FastAPI:
         trace = RequestTrace(completion_id, request.state.received_at, request.headers.get("x-local-run-id"),
                              request.headers.get("x-local-agent-id"), tuple(successors),
                              request.headers.get("x-local-graph-id"),
-                             request.headers.get("x-local-agent-protocol") == "delegate-v1")
+                             request.headers.get("x-local-agent-protocol") == "delegate-v1",
+                             request.headers.get("x-local-session-id"))
         options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
@@ -281,6 +285,7 @@ def baseline_args(parser):
     parser.add_argument("--prefetch-depth", type=int, default=1)
     parser.add_argument("--measure-transfers", action="store_true")
     parser.add_argument("--pin-scope", choices=("offload", "model"), default="offload")
+    parser.add_argument("--attention-kernel", choices=("auto", "cudnn"), default="auto")
 
 
 def transfer_options(args):
@@ -315,10 +320,12 @@ def baseline_backend(args):
         options = OffloadOptions(args.offload_ratio or 0, tuple(args.cpu_layers),
                                  None if args.host_budget_mib is None else args.host_budget_mib * 1024**2,
                                  args.accelerate_reference)
-    return PyTorchBackend(
+    backend = PyTorchBackend(
         ModelKey(model, revision, "bfloat16"), args.checkpoint_dir or model,
         args.context_limit, 512, args.gpu_budget_mib * 1024**2 if args.gpu_budget_mib is not None else None, args.metrics, options,
     )
+    backend.attention_kernel = args.attention_kernel
+    return backend
 
 
 def main():
@@ -331,10 +338,26 @@ def main():
     parser.add_argument("--graph-min-probability", type=float, default=.6)
     parser.add_argument("--graph-max-copy-ms", type=float, default=12)
     parser.add_argument("--graph-prefetch-ttl", type=float, default=30)
+    parser.add_argument("--kv-cache", action="store_true", help="Enable persistent compatible prefix caching")
+    parser.add_argument("--kv-gpu-budget-mib", type=int, default=512)
+    parser.add_argument("--kv-host-budget-mib", type=int, default=1024)
+    parser.add_argument("--kv-residency", choices=("gpu", "cpu", "auto"), default="auto")
+    parser.add_argument("--kv-policy", choices=("lru", "cost"), default="cost")
+    parser.add_argument("--kv-block-tokens", type=int, default=128)
+    parser.add_argument("--kv-max-entries", type=int, default=128)
+    parser.add_argument("--kv-pool-budget-mib", type=int, default=256)
+    parser.add_argument("--kv-no-pooling", action="store_true")
+    parser.add_argument("--kv-no-joint", action="store_true")
+    parser.add_argument("--kv-min-prefix-tokens", type=int, default=64)
+    parser.add_argument("--kv-pack-restores", action="store_true")
     parser.add_argument("--port", type=int, default=1235)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     transfers = transfer_options(args)
+    kv_options = KVOptions(args.kv_cache, args.kv_gpu_budget_mib * 1024**2, args.kv_host_budget_mib * 1024**2,
+                           args.kv_residency, args.kv_policy, not args.kv_no_pooling, args.kv_block_tokens,
+                           args.kv_max_entries, args.kv_pool_budget_mib * 1024**2, not args.kv_no_joint,
+                           args.kv_min_prefix_tokens, args.kv_pack_restores)
     scheduler_options = SchedulerOptions(args.graph_prefetch_budget_mib * 1024**2,
                                          args.graph_prefetch_chunk_mib * 1024**2,
                                          args.graph_min_probability, args.graph_max_copy_ms,
@@ -346,9 +369,10 @@ def main():
         backend = registry_from_file(
             args.registry, (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
-            args.residency_policy, args.metrics, transfers, scheduler_options,
+            args.residency_policy, args.metrics, transfers, scheduler_options, kv_options=kv_options,
+            attention_kernel=args.attention_kernel,
         )
-    elif transfers is not None:
+    elif transfers is not None or args.kv_cache:
         from .registry import ModelRegistry, ModelSpec
         base = baseline_backend(args)
         spec = ModelSpec(base.model_id, base.key.checkpoint, base.key.revision, base.source,
@@ -357,7 +381,8 @@ def main():
         backend = ModelRegistry(
             [spec], (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
-            args.residency_policy, args.metrics, transfers, scheduler_options,
+            args.residency_policy, args.metrics, transfers, scheduler_options, kv_options=kv_options,
+            attention_kernel=args.attention_kernel,
         )
     else:
         backend = baseline_backend(args)
