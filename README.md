@@ -166,7 +166,7 @@ executes four layers on the CPU and streams the remaining RAM-resident layers
 through one GPU staging block. Each layer keeps its request-local KV on its
 execution device. Embeddings, final norm and output head reside on the GPU.
 
-Admission accounts for unique BF16 weights, staging space, the KV cache at
+Admission accounts for unique weight payloads, staging space, the KV cache at
 the context limit and workspace headroom. The GPU allocator also enforces
 the configured cap. The host budget covers model-managed memory. Process
 RSS and total system RAM usage are sampled independently. Inspect `/health`
@@ -373,8 +373,8 @@ The existing request/profile metrics include predictions, early-route token,
 demand versus speculative H2D bytes, prefetch credits, useful/wasted bytes,
 event-measured exposed prefetch wait, CPU staging time, cleanup wait and skipped
 opportunities. `/health` includes current speculative reservations and cumulative
-scheduler counters. The memory manager exposes a reservation hook for future
-joint scheduling; KV caches remain request-local.
+scheduler counters. The memory manager also accounts for persistent KV blocks,
+request buffers and precision variants in joint admission.
 
 ```powershell
 .\.venv-inference\Scripts\python.exe -m experiments.graph_scheduling --registry data/inference/multi-models.json --output data/inference/graph-run --reference data/inference/cuda-step4/validated/logit-reference --repeats 2 --workflows
@@ -389,6 +389,119 @@ use the same Django tasks and model assignments for every online policy.
 small controlled trace's variable-size residency problem exactly. Its minimum
 required H2D volume is a reference lower bound on transfer cost, rather than a
 prediction of achievable latency. It is available only in the experiment runner.
+
+### Selective weight quantization
+
+Install the optional kernels into the inference environment without replacing
+PyTorch or CUDA:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m pip install -r inference/requirements-quantization.txt
+```
+
+Registry models accept `precision` (`bfloat16`, `int8`, `int4`, `nf4`, or
+`mixed`) and an explicit `quantization` object. For example, add this to a model
+row while retaining its original checkpoint, revision and source:
+
+```json
+{
+  "precision": "mixed",
+  "quantization": {
+    "method": "torchao",
+    "bits": "int4",
+    "group_size": 128,
+    "overrides": [
+      ["model.layers.0.*", "bf16"],
+      ["model.layers.*.self_attn.q_proj", "int8"]
+    ]
+  }
+}
+```
+
+Patterns target decoder linear modules or `lm_head`; later patterns win.
+Embeddings and normalization stay BF16. A tied output head retains its shared
+BF16 embedding weights. CPU-executed layers retain BF16. Activations and KV
+caches remain BF16 for all variants. TorchAO INT4 uses PyTorch's packed
+tinygemm CUDA kernel. INT8 uses TorchAO symmetric per-row weights and its eager
+W8A16 algorithm: temporary BF16 matrix expansion and GEMM. It saves resident
+weight bytes but is not a fused INT8 GEMM. `method: bitsandbytes`, `bits: nf4`
+uses packed NF4 and bitsandbytes execution. NF4 selective rules may retain BF16
+or use the TorchAO W8A16 representation for particular modules. bitsandbytes
+LLM.int8 is excluded because it quantizes activations. Group sizes are 32/64/128/256;
+INT8 is per-row irrespective of this INT4/NF4 group setting.
+
+The placement budget bounds the selected weight/staging plan. Larger SDPA math
+prefill workspaces lease additional shared GPU capacity and can evict idle models
+or KV blocks; their bytes are exposed in request residency metrics. This does
+not increase the shared GPU budget. Large batched NF4 output heads use bounded
+fused GEMV calls instead of expanding a full BF16 vocabulary matrix.
+
+For a single model, use `--weight-precision int4 --quantization-method torchao
+--quantization-group-size 128`. `--precision-overrides file.json` accepts an
+ordered JSON pattern/precision object. Explicit registry settings take
+precedence over these single-model flags.
+
+Variants are constructed once in bounded CUDA row tiles from the original
+checkpoint or an available BF16 CPU master. Derived safe tensor shards are
+cached under `data/quantized`; subsequent switches reuse packed CPU/GPU
+weights. Construction is excluded from warm replay timing and measured
+separately. Packed weights, scales, padding and eager dequantization workspace
+are charged to placement. Existing byte-copy streams, pools and speculative
+prefetch support mixed dtypes. Model and KV identities include the complete
+precision configuration, method, group size, format and kernel package version.
+
+An optional top-level registry `adaptive` object adds aliases selectable in the
+existing per-agent model field:
+
+```json
+{
+  "adaptive": {
+    "specialist-auto": {
+      "fallback": "specialist-bf16",
+      "quality_floor": 0.95,
+      "variants": [
+        {"model": "specialist-int4", "calibrated": true,
+         "quality": 0.97, "roles": {"triage": 1.0},
+         "latency_ms": 300, "prefill_ms": 40,
+         "decode_ms": 260, "prompt_tokens": 128}
+      ]
+    }
+  }
+}
+```
+
+These numbers illustrate the schema; supply measured calibration values.
+Set the optional agent role in the existing graph inspector to match a calibrated
+role key; otherwise selection uses the agent ID. Selection happens at request boundaries using calibrated role quality,
+execution latency, current residency, transfer bandwidth and joint weight/KV
+pressure. Uncalibrated or below-floor candidates are excluded. The fallback
+must share the checkpoint, revision and context semantics with every variant.
+Graph successor predictions use the selected precision variant. The policy
+does not quantize weights inside the generation loop.
+
+Reproduce module calibration, paired numerical/functional evaluation, the
+existing access replay, prefix reuse and Django workflows with:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase calibrate --models 1
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase calibrate --models 2
+# Separate processes retain the same budgets and release allocator host caches.
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes bf16 --workflows
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes int8 --workflows
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes int4 --workflows
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes mixed --workflows
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase adaptive --workflows
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase coexist --modes mixed
+.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase kernels
+```
+
+Calibration and held-out tasks are disjoint. Module activation errors guide a
+configurable memory/error constrained greedy selection; the summed error is a
+proxy, not a functional quality guarantee. Whole-model logit KL, perplexity,
+strict routing/final-answer validators and restricted Python function tests
+measure the resulting variants. Small evaluation sets cannot establish a
+2-percentage-point non-inferiority claim. Raw traces and measurements stay in
+`data/inference/quant-step7`.
 
 ### Persistent KV cache
 

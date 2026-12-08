@@ -146,7 +146,7 @@ def _history(run: ChatRun) -> list[dict]:
 
 def _stream_response(
     run: ChatRun, messages: list[dict], agent_id: str, targets=(), *,
-    expose: bool = True, model: str | None = None, successor_models=None, successors=None,
+    expose: bool = True, model: str | None = None, successor_models=None, successors=None, agent_role=None,
 ) -> str:
     assembled = ""
     pending = ""
@@ -162,6 +162,7 @@ def _stream_response(
         graph_id=str(run.flow_version_id) if run.flow_version_id else None,
         route_protocol=bool(run.flow_version_id),
         session_id=run.conversation_id,
+        agent_role=agent_role,
         on_metrics=(lambda metrics: _record_inference(run, metrics)) if run.profiling_enabled else None,
     ):
         if not run.first_token_at:
@@ -221,6 +222,8 @@ def reachable_successors(graph, current_id, default_model, depth_limit=4):
         for target in dict.fromkeys(children.get(parent, [])):
             hint = {"agent_id": target, "model": nodes[target].get("model") or default_model,
                     "parent_agent_id": parent, "depth": depth + 1}
+            if nodes[target].get("precisionRole"):
+                hint["role"] = nodes[target]["precisionRole"]
             result.append(hint)
             if len(json.dumps(result, separators=(",", ":"))) > 7000 or len(result) > 128:
                 result.pop()
@@ -275,6 +278,7 @@ def _execute_flow(run: ChatRun) -> str:
         raw = _stream_response(
             run, [{"role": "system", "content": system}, {"role": "user", "content": user}],
             current_id, targets, expose=False, model=node.get("model") or run.model,
+            agent_role=node.get("precisionRole"),
             successor_models={target: nodes[target].get("model") or run.model for target in targets},
             successors=reachable_successors(graph, current_id, run.model),
         )

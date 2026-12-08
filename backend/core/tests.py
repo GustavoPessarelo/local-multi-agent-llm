@@ -56,7 +56,7 @@ class ApiWorkflowTests(TestCase):
         graph = validate_graph({
             "rootId": "router",
             "nodes": [
-                {"id": "router", "name": "Router", "model": "router-small"},
+                {"id": "router", "name": "Router", "model": "router-small", "precisionRole": "routing"},
                 {"id": "specialist", "name": "Specialist", "model": "specialist-large"},
                 {"id": "reviewer", "name": "Reviewer"},
             ],
@@ -80,6 +80,7 @@ class ApiWorkflowTests(TestCase):
                           {"agent_id": "reviewer", "model": "default", "parent_agent_id": "specialist", "depth": 2}])
         self.assertEqual(stream.call_args_list[0].kwargs["graph_id"], str(version.id))
         self.assertEqual(stream.call_args_list[0].kwargs["session_id"], run.conversation_id)
+        self.assertEqual(stream.call_args_list[0].kwargs["agent_role"], "routing")
         self.assertTrue(stream.call_args_list[0].kwargs["route_protocol"])
         run.refresh_from_db()
         self.assertEqual(run.output, "323")

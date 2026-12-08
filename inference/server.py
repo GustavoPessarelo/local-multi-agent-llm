@@ -3,6 +3,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from threading import Event
@@ -209,6 +210,9 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
         try:
             successors = json.loads(request.headers.get("x-local-successors", "[]"))
             validate_successors(successors)
+            role = request.headers.get("x-local-agent-role")
+            if role is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", role):
+                raise ValueError("Agent role must use 1–80 letters, numbers, underscores or hyphens.")
             stops = (body.stop,) if isinstance(body.stop, str) else tuple(body.stop or ())
             if len(stops) > 4 or any(not stop or len(stop) > 256 for stop in stops):
                 raise ValueError("Provide up to four nonempty stop strings of at most 256 characters.")
@@ -223,7 +227,7 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
                              request.headers.get("x-local-agent-id"), tuple(successors),
                              request.headers.get("x-local-graph-id"),
                              request.headers.get("x-local-agent-protocol") == "delegate-v1",
-                             request.headers.get("x-local-session-id"))
+                             request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"))
         options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
@@ -332,6 +336,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     baseline_args(parser)
     parser.add_argument("--registry", type=Path, help="JSON model registry configuration")
+    parser.add_argument("--weight-precision", choices=("bfloat16", "int8", "int4", "nf4"), default="bfloat16")
+    parser.add_argument("--quantization-method", choices=("torchao", "bitsandbytes"))
+    parser.add_argument("--quantization-group-size", type=int, default=128)
+    parser.add_argument("--precision-overrides", type=Path, help="Ordered JSON module pattern to precision mapping")
     parser.add_argument("--residency-policy", choices=("on-demand", "lru", "lfu", "cost", "capacity", "graph", "graph-prefetch"), default="lru")
     parser.add_argument("--graph-prefetch-budget-mib", type=int, default=1024)
     parser.add_argument("--graph-prefetch-chunk-mib", type=int, default=64)
@@ -372,10 +380,16 @@ def main():
             args.residency_policy, args.metrics, transfers, scheduler_options, kv_options=kv_options,
             attention_kernel=args.attention_kernel,
         )
-    elif transfers is not None or args.kv_cache:
+    elif transfers is not None or args.kv_cache or args.weight_precision != "bfloat16" or args.precision_overrides:
         from .registry import ModelRegistry, ModelSpec
+        from .quantization import QuantizationConfig
         base = baseline_backend(args)
+        quantization = None if args.weight_precision == "bfloat16" and not args.precision_overrides else QuantizationConfig(
+            args.quantization_method or ("bitsandbytes" if args.weight_precision == "nf4" else "torchao"),
+            "bf16" if args.weight_precision == "bfloat16" else args.weight_precision, args.quantization_group_size,
+            tuple(json.loads(args.precision_overrides.read_text()).items()) if args.precision_overrides else ())
         spec = ModelSpec(base.model_id, base.key.checkpoint, base.key.revision, base.source,
+                         precision="mixed" if args.precision_overrides else args.weight_precision, quantization=quantization,
                          context_limit=base.context_limit, default_max_tokens=base.default_max_tokens,
                          offload_ratio=args.offload_ratio or 0, cpu_layers=tuple(args.cpu_layers))
         backend = ModelRegistry(

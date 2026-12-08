@@ -84,17 +84,20 @@ class PinnedPool:
                 return tensor.narrow(0, offset - begin, size)
         raise ValueError("Pinned lease crosses a backing allocation.")
 
-    def acquire(self, elements):
+    def acquire(self, elements, alignment=1):
         for index in sorted(range(len(self.free)), key=lambda i: self.free[i][1]):
             offset, size = self.free[index]
-            if size >= elements:
-                if size == elements:
-                    self.free.pop(index)
-                else:
-                    self.free[index] = (offset + elements, size - elements)
+            start = ceil(offset / alignment) * alignment
+            padding = start - offset
+            if size >= elements + padding:
+                self.free.pop(index)
+                if padding:
+                    self.free.append((offset, padding))
+                if size > elements + padding:
+                    self.free.append((start + elements, size - elements - padding))
                 self.active_bytes += elements * 2
                 self.peak_active_bytes = max(self.peak_active_bytes, self.active_bytes)
-                return PinnedLease(self, offset, elements)
+                return PinnedLease(self, start, elements)
         return None
 
     def release(self, offset, size):
@@ -154,30 +157,34 @@ class DevicePool:
 
 
 class ParameterLayout:
-    """Pack underlying BF16 storages once, retaining strides, offsets and ties."""
-    def __init__(self, block):
+    """Byte-aligned mixed dtype storage, retaining strides, offsets and ties.
+
+    Backing pools remain BF16 slabs; views reinterpret bytes without converting
+    packed integer weights or floating point scales.
+    """
+    def __init__(self, block, parameters=None, independent=False):
         self.parameters = []
         groups = {}
-        parameters = list(block.named_parameters(remove_duplicate=False))
+        parameters = list(block.named_parameters(remove_duplicate=False) if parameters is None else parameters)
         for name, parameter in parameters:
-            if parameter.dtype != torch.bfloat16:
-                raise ValueError("Packed transfers require BF16 parameters.")
-            identity = parameter.untyped_storage()._cdata
-            begin = parameter.storage_offset()
-            end = begin + sum((size - 1) * stride for size, stride in zip(parameter.shape, parameter.stride())) + 1
+            identity = id(parameter) if independent else parameter.untyped_storage()._cdata
+            begin = parameter.storage_offset() * parameter.element_size()
+            end = begin + (sum((size - 1) * stride for size, stride in zip(parameter.shape, parameter.stride())) + 1) * parameter.element_size()
             previous = groups.get(identity, (begin, end))
             groups[identity] = (min(begin, previous[0]), max(end, previous[1]))
         offsets = {}
-        self.elements = 0
+        byte_offset = 0
         for identity, (begin, end) in groups.items():
-            self.elements = ceil(self.elements / 128) * 128
-            offsets[identity] = self.elements - begin
-            self.elements += end - begin
+            byte_offset = ceil(byte_offset / 256) * 256
+            offsets[identity] = byte_offset - begin
+            byte_offset += end - begin
+        self.elements = ceil(byte_offset / 256) * 128
         for name, parameter in parameters:
-            identity = parameter.untyped_storage()._cdata
+            identity = id(parameter) if independent else parameter.untyped_storage()._cdata
             self.parameters.append((name, tuple(parameter.shape), tuple(parameter.stride()),
-                                    offsets[identity] + parameter.storage_offset(), id(parameter)))
-        self.payload_bytes = sum(p.nbytes for p in block.parameters())
+                                    offsets[identity] + parameter.storage_offset() * parameter.element_size(),
+                                    id(parameter), parameter.dtype, parameter.element_size()))
+        self.payload_bytes = sum(p.nbytes for p in {id(p): p for _, p in parameters}.values())
 
     @property
     def nbytes(self):
@@ -185,9 +192,12 @@ class ParameterLayout:
 
     def views(self, flat):
         aliases, result = {}, {}
-        for name, shape, stride, offset, identity in self.parameters:
+        raw = flat.view(torch.uint8)
+        for name, shape, stride, offset, identity, dtype, itemsize in self.parameters:
             if identity not in aliases:
-                aliases[identity] = flat.as_strided(shape, stride, flat.storage_offset() + offset)
+                span = (sum((size - 1) * step for size, step in zip(shape, stride)) + 1) * itemsize
+                typed = raw.narrow(0, offset, span).view(dtype)
+                aliases[identity] = typed.as_strided(shape, stride)
             result[name] = aliases[identity]
         return result
 
@@ -274,7 +284,7 @@ class TransferResources:
         targets = {}
         if self.options.pinned and self.options.pin_scope == "model":
             full_layout = ParameterLayout(model)
-            lease = self.pinned_pool.acquire(full_layout.elements)
+            lease = self.pinned_pool.acquire(full_layout.elements, alignment=128)
             if lease is not None:
                 host.leases.append(lease)
                 host.model_payload_bytes = full_layout.payload_bytes
@@ -285,7 +295,7 @@ class TransferResources:
                     layout = ParameterLayout(model.model.layers[layer.index])
                     prefix = f"model.layers.{layer.index}."
                     views = {name[len(prefix):]: value for name, value in targets.items() if name.startswith(prefix)}
-                    offset = min(value.storage_offset() for value in views.values())
+                    offset = min(value.storage_offset() * value.element_size() // 2 for value in views.values())
                     flat = lease.tensor.as_strided((layout.elements,), (1,), offset)
                     host.layers[layer.index] = (layout, flat, views)
                 return host, targets
@@ -296,7 +306,7 @@ class TransferResources:
             if not self.options.pinned:
                 host.layers[layer.index] = (layout, None, {})
                 continue
-            lease = self.pinned_pool.acquire(layout.elements)
+            lease = self.pinned_pool.acquire(layout.elements, alignment=128)
             if lease is None:
                 host.pageable[layer.index] = layout
                 continue
@@ -322,15 +332,15 @@ class TransferResources:
             destination.copy_(source, non_blocking=False)
             self.layout_fallback_copies += 1
             return
-        source_flat = source.reshape(-1)
-        destination_flat = destination.reshape(-1)
-        for offset in range(0, source_flat.numel(), self.options.chunk_bytes // 2):
+        source_flat = source.reshape(-1).view(torch.uint8)
+        destination_flat = destination.reshape(-1).view(torch.uint8)
+        for offset in range(0, source_flat.numel(), self.options.chunk_bytes):
             index = self.stage_index % len(self.host_stages)
             self.stage_index += 1
             if self.host_done[index] is not None:
                 self.host_done[index].synchronize()
-            count = min(source_flat.numel() - offset, self.options.chunk_bytes // 2)
-            host = self.host_stages[index].tensor[:count]
+            count = min(source_flat.numel() - offset, self.options.chunk_bytes)
+            host = self.host_stages[index].tensor.view(torch.uint8)[:count]
             started = perf_counter()
             host.copy_(source_flat[offset:offset + count])
             self.host_stage_ms += (perf_counter() - started) * 1000
@@ -385,9 +395,8 @@ def staging_configuration(model, state, gpu, options):
     streamed = [layer for layer in state.layers if layer.weight_device == "cpu" and layer.execution_device != "cpu"]
     if not streamed:
         return 0, 0, 0
-    largest = (max(ParameterLayout(model.model.layers[layer.index]).nbytes for layer in streamed)
-               if options.packed else max(layer.weight_bytes for layer in streamed))
-    capacity = (gpu.budget_bytes - state.resident_gpu_bytes - 256 * 1024**2) // largest
+    largest = max(ParameterLayout(model.model.layers[layer.index]).nbytes for layer in streamed)
+    capacity = (gpu.budget_bytes - state.resident_gpu_bytes - state.transfer_reserve_bytes) // largest
     slots = min(options.depth + 1, capacity)
     if slots < 1:
         raise CapacityError("Transfer staging cannot fit the configured GPU budget.")
@@ -438,16 +447,20 @@ class LayerPipeline:
         self.installed = False
         self.reset()
 
-    def request_budget(self, prompt_tokens, completion_tokens):
+    def request_budget(self, prompt_tokens, completion_tokens, workspace_bytes=0, query_tokens=None):
         if not self.streamed:
             return 0, self.state.base_gpu_required_bytes
         config = self.config
         gpu_layers = sum(layer.execution_device != "cpu" for layer in self.state.layers)
         kv = (4 * config.num_key_value_heads * (config.hidden_size // config.num_attention_heads)
               * (prompt_tokens + completion_tokens) * gpu_layers)
-        workspace = max(256 * 1024**2, 8 * prompt_tokens * config.intermediate_size)
+        workspace = max(256 * 1024**2, 8 * (prompt_tokens if query_tokens is None else query_tokens) * config.intermediate_size,
+                        self.state.dequant_workspace_bytes, workspace_bytes)
         base = self.state.resident_gpu_bytes + kv + workspace
-        slots = min(self.reserved_slots, (self.gpu_budget - base) // self.stage_size)
+        # Placement remains bounded by the model budget; extra request workspace
+        # is leased separately from the shared GPU budget by the registry.
+        budget = self.gpu_budget + max(0, workspace - self.state.execution_workspace_bytes)
+        slots = min(self.reserved_slots, (budget - base) // self.stage_size)
         if slots < 1:
             raise CapacityError("Request cannot fit KV, workspace and one weight staging buffer.")
         return slots, max(self.state.base_gpu_required_bytes, base + slots * self.stage_size)
@@ -473,24 +486,14 @@ class LayerPipeline:
     def allocate_slot(self):
         before_ms = self.resources.device_pool.allocation_ms
         before_count = self.resources.device_pool.allocations
-        flat = self.resources.device_pool.acquire(self.stage_size // 2) if self.options.packed else None
-        if self.options.packed:
-            self.allocated_ms += self.resources.device_pool.allocation_ms - before_ms
-            self.allocations += self.resources.device_pool.allocations - before_count
+        flat = self.resources.device_pool.acquire(self.stage_size // 2)
+        self.allocated_ms += self.resources.device_pool.allocation_ms - before_ms
+        self.allocations += self.resources.device_pool.allocations - before_count
         try:
             buffers = {}
             for index in self.streamed:
                 layout, _, source_views = self.host_layers.layers[index]
-                if self.options.packed:
-                    buffers[index] = layout.views(flat)
-                else:
-                    # Supported decoder blocks share shapes within a model.
-                    if not buffers:
-                        started = perf_counter()
-                        values = {name: torch.empty_like(value, device=self.device) for name, value in source_views.items()}
-                        self.allocated_ms += (perf_counter() - started) * 1000
-                        self.allocations += len(values)
-                    buffers[index] = values
+                buffers[index] = layout.views(flat)
             return {"flat": flat, "views": buffers, "free": None}
         except BaseException:
             if flat is not None:

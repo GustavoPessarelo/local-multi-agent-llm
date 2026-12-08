@@ -1,0 +1,3 @@
+# Optional weight-only kernels; keep the existing torch/CUDA environment.
+torchao==0.16.0
+bitsandbytes==0.49.2

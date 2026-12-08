@@ -13,7 +13,7 @@ from .backend import (
     CapacityError, DeviceBudget, GenerationOptions, GenerationResult, ModelKey, ModelPlacement, RequestTrace,
 )
 from .telemetry import MemorySampler, elapsed_ms, record_metrics
-from .offload import CopyStats, OffloadOptions, load_offloaded
+from .offload import CopyStats, OffloadOptions, load_offloaded, request_workspace_bytes
 
 
 class ChatTextStreamer:
@@ -213,6 +213,11 @@ class PyTorchBackend:
                 return self.model(input_ids=inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
         return self.model(input_ids=inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
 
+    def request_workspace_bytes(self, prompt_tokens):
+        # Windows SDPA can select the dense GQA math fallback even with packed weights.
+        return request_workspace_bytes(self.model.config, prompt_tokens, self.offload_state.dequant_workspace_bytes,
+            self.attention_kernel, any(p.execution_device != "cpu" for p in self.offload_state.layers))
+
     def tokens(self, prompt, options, cancelled):
         """Yield a token ID and its raw logits after each synchronized step."""
         generator = None
@@ -312,6 +317,7 @@ class PyTorchBackend:
                    if self.offload_state and self.offload_state.pipeline else {}),
                 "request_id": trace.request_id, "run_id": trace.run_id, "agent_id": trace.agent_id,
                 "session_id": trace.session_id,
+                "agent_role": trace.agent_role,
                 "attention_kernel": self.attention_kernel,
                 "cuda_allocator": torch.cuda.memory.get_allocator_backend(),
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,

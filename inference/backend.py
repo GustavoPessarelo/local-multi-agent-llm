@@ -14,6 +14,7 @@ class ModelKey:
     checkpoint: str
     revision: str
     precision: str
+    quantization: str = ""
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class RequestTrace:
     graph_id: str | None = None
     route_protocol: bool = False
     session_id: str | None = None
+    agent_role: str | None = None
 
 
 @dataclass

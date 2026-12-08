@@ -21,6 +21,7 @@ from .telemetry import MemorySampler, elapsed_ms, record_metrics
 from .transfers import TransferOptions, TransferResources
 from .scheduling import GraphScheduler, SchedulerOptions
 from .kv_cache import KVCacheManager, KVOptions
+from .quantization import config_from_dict, prepare_model, build_variant, load_registered_variant, variant_directory
 
 
 @dataclass(frozen=True)
@@ -35,10 +36,27 @@ class ModelSpec:
     offload_ratio: float = 0
     cpu_layers: tuple[int, ...] = ()
     gpu_budget_bytes: int | None = None
+    quantization: object = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "cpu_layers", tuple(self.cpu_layers))
+        object.__setattr__(self, "quantization", config_from_dict(self.quantization))
+        if self.quantization and self.cpu_layers:
+            from dataclasses import replace
+            object.__setattr__(self, "quantization", replace(self.quantization, overrides=(
+                *self.quantization.overrides, *((f"model.layers.{i}.*", "bf16") for i in self.cpu_layers
+                    if (f"model.layers.{i}.*", "bf16") not in self.quantization.overrides))))
+        if self.precision not in {"bfloat16", "int8", "int4", "nf4", "mixed"}:
+            raise ValueError("Unsupported weight precision.")
+        if (self.precision != "bfloat16") != (self.quantization is not None):
+            raise ValueError("Quantized precision requires explicit representation metadata.")
+        if self.quantization and self.precision != "mixed" and self.quantization.bits != self.precision:
+            raise ValueError("Declared precision must match the packed base representation.")
 
     @property
     def key(self):
-        return ModelKey(self.checkpoint, self.revision, self.precision)
+        return ModelKey(self.checkpoint, self.revision, self.precision,
+                        self.quantization.identity() if self.quantization else "")
 
 
 @dataclass
@@ -61,6 +79,9 @@ class ModelEntry:
     template: object = None
     loading: object = None
     load_cancel: object = None
+    quantization_metrics: object = None
+    bf16_weight_bytes: int = 0
+    host_load_ms: float = 0
 
 
 def victim(entries, policy, tier):
@@ -86,12 +107,29 @@ class RegistryModel:
         return self.entry.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
 
     def generate(self, prompt, options, trace, cancelled, emit=None):
+        if self.registry.precision_policy and self.model_id in self.registry.precision_policy.config:
+            with self.registry.lock:
+                selected_at = perf_counter()
+                entry, selection = self.registry.precision_policy.select(self.model_id, prompt, trace)
+                selection["selection_overhead_ms"] = elapsed_ms(selected_at)
+                selection.update(request_id=trace.request_id, run_id=trace.run_id, agent_id=trace.agent_id,
+                                 agent_role=trace.agent_role, session_id=trace.session_id)
+                record_metrics("precision_decision", selection, self.registry.metrics_path)
+                result = self.registry.generate(entry, prompt, options, trace, cancelled, emit)
+                if result.metrics.get("residency") is not None:
+                    self.registry.precision_policy.record(self.model_id, trace, selection["selected_variant"])
+                result.metrics["precision_selection"] = {**selection,
+                    "variant_activation_ms": result.metrics.get("residency", {}).get("model_switch_ms", 0),
+                    "precision_switch_ms": result.metrics.get("residency", {}).get("model_switch_ms", 0)
+                    if selection["variant_changed"] else 0}
+                record_metrics("precision_selection", result.metrics["precision_selection"], self.registry.metrics_path)
+                return result
         return self.registry.generate(self.entry, prompt, options, trace, cancelled, emit)
 
 
 class ModelRegistry:
     def __init__(self, specs, gpu_budget_bytes, host_budget_bytes, policy="lru", metrics_path=None, transfers=None,
-                 scheduler_options=None, oracle=None, kv_options=None, attention_kernel="auto"):
+                 scheduler_options=None, oracle=None, kv_options=None, attention_kernel="auto", adaptive=None):
         if policy not in {"on-demand", "lru", "lfu", "cost", "capacity", "graph", "graph-prefetch", "oracle"}:
             raise ValueError("Unsupported residency policy.")
         if policy == "oracle" and oracle is None:
@@ -114,6 +152,7 @@ class ModelRegistry:
         if attention_kernel not in {"auto", "cudnn"}:
             raise ValueError("Unsupported SDPA kernel preference.")
         self.attention_kernel = attention_kernel
+        self.adaptive_config, self.precision_policy = adaptive or {}, None
         self.kv_cache = None
         # Reservation hook for future jointly managed resources. No persistent KV state exists here.
         self.external_gpu_reserve_bytes = 0
@@ -152,9 +191,10 @@ class ModelRegistry:
                     self.resources = TransferResources(self.transfer_options, self.monitor.device)
                 if self.kv_options.enabled:
                     self.kv_cache = KVCacheManager(self, self.kv_options)
+                tokenizers = {}
                 for spec in self.specs:
-                    if not spec.id or not spec.revision or spec.precision != "bfloat16":
-                        raise ValueError("Each model needs an ID, pinned revision and bfloat16 precision.")
+                    if not spec.id or not spec.revision:
+                        raise ValueError("Each model needs an ID and pinned revision.")
                     if min(spec.context_limit, spec.default_max_tokens) < 1:
                         raise ValueError("Context and generation limits must be positive.")
                     if spec.key in self.entries:
@@ -168,20 +208,29 @@ class ModelRegistry:
                         config = AutoConfig.from_pretrained(spec.source, revision=spec.revision, trust_remote_code=False)
                         if config.model_type not in {"qwen2", "llama"}:
                             raise ValueError(f"Unsupported decoder adapter {config.model_type!r}.")
-                        tokenizer = AutoTokenizer.from_pretrained(spec.source, revision=spec.revision, trust_remote_code=False)
+                        tokenizer_key = (spec.source, spec.revision)
+                        if tokenizer_key not in tokenizers:
+                            tokenizers[tokenizer_key] = AutoTokenizer.from_pretrained(
+                                spec.source, revision=spec.revision, trust_remote_code=False)
+                        tokenizer = tokenizers[tokenizer_key]
                         with init_empty_weights(include_buffers=False):
                             skeleton = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
                         skeleton.tie_weights()
+                        bf16_weight_bytes = sum(p.nbytes for p in skeleton.parameters())
+                        prepare_model(skeleton, spec.quantization)
                         weight_bytes = sum(p.nbytes for p in skeleton.parameters())
                         largest = max(p.nbytes for p in skeleton.parameters())
                         entry = ModelEntry(spec, config, tokenizer, weight_bytes, largest)
+                        entry.bf16_weight_bytes = bf16_weight_bytes
                         # Reject impossible configurations before admitting any weights.
                         self._placement(entry, skeleton)
                         self.entries[spec.key] = entry
-                        if self.policy == "graph-prefetch":
-                            entry.template = skeleton
+                        entry.template = skeleton
                         del skeleton
                     self.aliases[spec.id] = entry
+                if self.adaptive_config:
+                    from .precision import AdaptivePrecision
+                    self.precision_policy = AdaptivePrecision(self, self.adaptive_config)
                 record_metrics("registry_load", self.capabilities(), self.metrics_path)
             except BaseException:
                 self.unload()
@@ -239,6 +288,12 @@ class ModelRegistry:
             return True
         if entry.loading is not None:
             return self._finish_host(entry, wait=not speculative)
+        if speculative and entry.spec.quantization is not None and not (variant_directory(
+                entry.spec.source, entry.spec.revision, entry.spec.quantization) / "manifest.json").is_file():
+            # Variant construction needs CUDA scratch and must run under normal
+            # admission, never in a concurrent disk-loader thread.
+            self.scheduler.totals["skip_uncalibrated_variant_load"] += 1
+            return False
         if speculative and not Path(entry.spec.source).is_dir():
             self.scheduler.totals["skip_uncached_checkpoint"] += 1
             return False
@@ -248,6 +303,7 @@ class ModelRegistry:
             with init_empty_weights(include_buffers=False):
                 skeleton = AutoModelForCausalLM.from_config(entry.config, dtype=torch.bfloat16, attn_implementation="sdpa")
             skeleton.tie_weights()
+            prepare_model(skeleton, entry.spec.quantization)
         _, _, placement, required = self._placement(entry, skeleton)
         targets = None
         if self.resources:
@@ -260,12 +316,41 @@ class ModelRegistry:
                 if self.host_executor is None:
                     self.host_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-host-loader")
                 entry.load_cancel = Event()
-                entry.loading = self.host_executor.submit(load_cpu_model, entry.spec.source, entry.spec.revision,
-                                                         entry.config, targets, skeleton, entry.load_cancel)
+                if entry.spec.quantization is None:
+                    entry.loading = self.host_executor.submit(load_cpu_model, entry.spec.source, entry.spec.revision,
+                                                             entry.config, targets, skeleton, entry.load_cancel)
+                else:
+                    directory = variant_directory(entry.spec.source, entry.spec.revision, entry.spec.quantization)
+                    entry.quantization_metrics = {"quantization_ms": 0., "variant_cache_hit": True}
+                    entry.loading = self.host_executor.submit(load_registered_variant, directory, skeleton,
+                                                             entry.spec, targets, entry.load_cancel)
                 self._ensure_maintenance()
                 self.scheduler.totals["host_prefetch_started"] += 1
                 return False
-            model = load_cpu_model(entry.spec.source, entry.spec.revision, entry.config, targets, skeleton)
+            if entry.spec.quantization is None:
+                loaded_at = perf_counter()
+                model = load_cpu_model(entry.spec.source, entry.spec.revision, entry.config, targets, skeleton)
+                entry.host_load_ms = elapsed_ms(loaded_at)
+            else:
+                directory = variant_directory(entry.spec.source, entry.spec.revision, entry.spec.quantization)
+                source_model = next((e.host_model for e in self.entries.values() if e.host_model is not None
+                    and e.spec.checkpoint == entry.spec.checkpoint and e.spec.revision == entry.spec.revision
+                    and e.spec.quantization is None), None)
+                if not (directory / "manifest.json").is_file():
+                    # Quantize bounded row tiles, admitting scratch jointly with
+                    # existing GPU models and persistent KV state.
+                    scratch = 64 * 1024**2 + max((min(m.out_features, 256) *
+                        ((m.in_features + 1023) // 1024 * 1024) * 40 for m in skeleton.modules()
+                        if hasattr(m, "bits")), default=0)
+                    self._make_gpu_room(entry, scratch)
+                    if self.resources:
+                        self.resources.device_pool.trim(max(0, self.gpu_budget_bytes - scratch -
+                            sum(e.gpu_charge for e in self.entries.values()) - self.external_gpu_reserve_bytes))
+                directory, entry.quantization_metrics = build_variant(entry.spec.source, entry.spec.revision,
+                    entry.spec.quantization, skeleton, source_model, device=self.monitor.device)
+                loaded_at = perf_counter()
+                model = load_registered_variant(directory, skeleton, entry.spec, targets)
+                entry.host_load_ms = elapsed_ms(loaded_at)
         except BaseException:
             if entry.host_layers:
                 entry.host_layers.close()
@@ -451,13 +536,26 @@ class ModelRegistry:
             # Retained master weights plus this request's CPU workspace must fit.
             extra = host_required - entry.weight_bytes
             self._make_host_room(entry, extra)
-            self._make_gpu_room(entry, state.gpu_required_bytes)
+            # Native allocator segments containing thousands of retained KV
+            # blocks can strand enough free bytes to prevent a large embedding
+            # allocation. Reserve an activation-only allocation margin, release
+            # idle stages, and gather fewer scattered KV blocks before switching.
+            allocation_margin = (min(entry.largest_tensor_bytes, 512 * 1024**2)
+                                 if self.kv_cache and torch.cuda.memory.get_allocator_backend() == "native" else 0)
+            admitted = min(self.gpu_budget_bytes, state.gpu_required_bytes + allocation_margin)
+            pending = (self.scheduler.partial if self.scheduler and self.scheduler.partial
+                       and self.scheduler.partial.key == entry.spec.key else None)
+            # Promotion copies the speculative tensors into the resident slab;
+            # both allocations remain live until the switch event completes.
+            if pending:
+                admitted += pending.bytes
+            self._make_gpu_room(entry, admitted)
             partial = self.scheduler.take(entry) if self.scheduler else None
             if self.resources:
                 from .transfers import staging_configuration
                 size, slots, _ = staging_configuration(entry.host_model, state, gpu, self.transfer_options)
                 free_budget = (self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values())
-                               - state.gpu_required_bytes - self.external_gpu_reserve_bytes)
+                               - admitted - self.external_gpu_reserve_bytes)
                 self.resources.device_pool.trim(free_budget, size // 2, slots if self.transfer_options.packed else 0)
                 self.resources.begin_switch()
             copy_started = perf_counter()
@@ -510,6 +608,10 @@ class ModelRegistry:
         entry.hits += 1
         entry.gpu_last_used = entry.host_last_used = self.clock
         return {"model_switch_ms": elapsed_ms(started), "gpu_cache_hit": gpu_hit, "host_cache_hit": host_hit,
+                "weight_bytes": entry.weight_bytes, "quantization": entry.quantization_metrics,
+                "host_model_load_ms": entry.host_load_ms if not host_hit else 0.,
+                "bf16_weight_bytes": entry.bf16_weight_bytes,
+                "compression_ratio": entry.bf16_weight_bytes / entry.weight_bytes,
                 "activation_h2d_weight_bytes": h2d_bytes, "activation_h2d_ms": activation_copy_ms,
                 "activation_build_ms": activation_build_ms if not gpu_hit else 0.0,
                 "prefetched_weight_bytes": prefetched_bytes if not gpu_hit else 0,
@@ -535,6 +637,8 @@ class ModelRegistry:
                             self._cancel_host_prefetches(wait=True)
                         return GenerationResult("", "cancelled", {"prompt_tokens": len(prompt), "generated_tokens": 0}, [])
                     if self.scheduler:
+                        if self.precision_policy:
+                            self.precision_policy.successors(trace)
                         self._poll_host_prefetches()
                         self._cancel_host_prefetches(except_key=entry.spec.key)
                         self.scheduler.begin(trace, entry)
@@ -551,21 +655,42 @@ class ModelRegistry:
                         return GenerationResult("", "cancelled", {"prompt_tokens": len(prompt), "generated_tokens": 0}, [])
                     evictions = self.counters["gpu_evictions"]
                     pipeline = entry.backend.offload_state.pipeline
+                    state = entry.backend.offload_state
+                    workspace = entry.backend.request_workspace_bytes(len(prompt))
+                    guard = (min(entry.largest_tensor_bytes, 256 * 1024**2)
+                             if entry.largest_tensor_bytes >= 16 * 1024**2
+                             and torch.cuda.memory.get_allocator_backend() == "native" else 0)
+                    query_tokens = len(prompt)
+                    padded = (min(entry.backend.context_limit, self.kv_cache.capacity(len(prompt) + options.max_tokens)) - options.max_tokens
+                              if self.kv_cache else len(prompt))
+                    reusable = self.kv_cache.gpu_prefix_tokens(entry.backend, prompt) if self.kv_cache else 0
+                    if reusable:
+                        queries = len(prompt) - reusable
+                        smaller_workspace = entry.backend.request_workspace_bytes(queries)
+                        smaller_required = (pipeline.request_budget(padded, options.max_tokens, smaller_workspace, queries)[1]
+                            if pipeline else state.gpu_required_bytes + max(0, smaller_workspace - state.execution_workspace_bytes))
+                        occupied = sum(e.gpu_charge for e in self.entries.values() if e is not entry)
+                        # No eviction may invalidate this prediction. Otherwise
+                        # reserve a full prefill, which remains safe after eviction.
+                        if occupied + smaller_required + guard + self.external_gpu_reserve_bytes <= self.gpu_budget_bytes:
+                            workspace, query_tokens = smaller_workspace, queries
                     if pipeline:
-                        padded = (min(entry.backend.context_limit, self.kv_cache.capacity(len(prompt) + options.max_tokens)) - options.max_tokens
-                                  if self.kv_cache else len(prompt))
-                        slots, required = pipeline.request_budget(padded, options.max_tokens)
-                        self._make_gpu_room(entry, required)
+                        slots, required = pipeline.request_budget(padded, options.max_tokens, workspace, query_tokens)
+                        self._make_gpu_room(entry, required + guard)
                         free_budget = (self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values() if e is not entry)
-                                       - required - self.external_gpu_reserve_bytes)
+                                       - required - guard - self.external_gpu_reserve_bytes)
                         self.resources.device_pool.trim(free_budget, pipeline.stage_size // 2,
                                                         max(0, slots - len(pipeline.slots)) if pipeline.options.packed else 0)
                         pipeline.resize(slots)
-                        entry.gpu_charge = required
-                    elif self.kv_cache:
-                        required = entry.backend.offload_state.gpu_required_bytes
-                        self._make_gpu_room(entry, required)
-                        entry.gpu_charge = required
+                        entry.gpu_charge = required + guard
+                    else:
+                        required = state.gpu_required_bytes + max(0, workspace - state.execution_workspace_bytes)
+                        self._make_gpu_room(entry, required + guard)
+                        entry.gpu_charge = required + guard
+                    switch["execution_workspace_bytes"] = workspace
+                    switch["extra_shared_workspace_bytes"] = max(0, workspace - state.execution_workspace_bytes)
+                    switch["allocator_guard_bytes"] = guard
+                    switch["admitted_prefill_query_tokens"] = query_tokens
                     if self.resources:
                         # resize() can return slots to the free pool. They are
                         # no longer in the model's charge and must not consume
@@ -623,7 +748,8 @@ class ModelRegistry:
 
     def capabilities(self):
         return {"backend": "pytorch-registry", "policy": self.policy, "attention_kernel": self.attention_kernel, "models": [
-            {"id": alias, "key": asdict(e.spec.key), "architecture": e.config.model_type,
+            {"id": alias, "key": asdict(e.spec.key), "architecture": e.config.model_type, "weight_bytes": e.weight_bytes,
+             "bf16_weight_bytes": e.bf16_weight_bytes, "compression_ratio": e.bf16_weight_bytes / e.weight_bytes,
              "host_resident": e.host_model is not None, "gpu_resident": e.backend is not None}
             for alias, e in self.aliases.items()],
             "devices": [asdict(self.monitor.placement.devices[0]), asdict(self.host)],
@@ -634,6 +760,7 @@ class ModelRegistry:
             **({"transfer_options": asdict(self.transfer_options)} if self.transfer_options else {}),
             **({"scheduler_options": asdict(self.scheduler.options)} if self.scheduler else {}),
             "kv_options": asdict(self.kv_options),
+            "adaptive_precision": self.adaptive_config,
             "counters": dict(self.counters)}
 
     def memory_stats(self):
@@ -689,4 +816,4 @@ def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metric
         row.setdefault("source", row["checkpoint"])
         specs.append(ModelSpec(**row))
     return ModelRegistry(specs, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers, scheduler_options, oracle,
-                         kv_options, attention_kernel)
+                         kv_options, attention_kernel, data.get("adaptive"))

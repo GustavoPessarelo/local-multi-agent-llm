@@ -55,6 +55,18 @@ def tasks():
                "26", "data", demo="non_linear_routing")
 
 
+def calibration_tasks():
+    """Application-protocol calibration; disjoint from the 33 evaluation tasks."""
+    for index, start in enumerate((91, 98)):
+        yield Task("math", f"CALCULE: {start} × 7. Responda somente o inteiro.", str(start * 7), "math")
+        yield Task("code", f"Qual valor o código Python print(sum([{start}, 8, 12])) imprime? Só o inteiro.",
+                   str(start + 20), "code")
+        units = [start, start + 3, start + 5]
+        yield Task("data", f"Dados CSV, coluna unidades: {units}. Some a coluna. Responda somente o inteiro.", str(sum(units)), "data")
+        word = ("topazio", "cobalto")[index]
+        yield Task("instruction", f"Escreva a palavra {word} em maiúsculas. Responda somente a palavra.", word.upper(), "writing")
+
+
 def fixture_graph(branch):
     solver = "Resolva a solicitação. Depois da linha FINAL, escreva somente o valor solicitado, sem explicações."
     if not branch:
@@ -197,6 +209,7 @@ def main():
     parser.add_argument("--embeddings-url", default="", help="Optional loopback embedding service")
     parser.add_argument("--metrics", type=Path, default=ROOT / "data/inference/workflows.jsonl")
     parser.add_argument("--limit", type=int, help="Run only the first N fixtures")
+    parser.add_argument("--split", choices=("calibration", "evaluation"), default="evaluation")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
@@ -209,7 +222,7 @@ def main():
     django.setup()
     args.metrics.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.metrics.parent, prefix="workflow-") as temp:
-        run_suite(Path(temp), list(tasks())[:args.limit], args.metrics, args.base_url, args.embeddings_url, args.model,
+        run_suite(Path(temp), list(calibration_tasks() if args.split == "calibration" else tasks())[:args.limit], args.metrics, args.base_url, args.embeddings_url, args.model,
                   json.loads(args.agent_models.read_text(encoding="utf-8")) if args.agent_models else None)
 
 

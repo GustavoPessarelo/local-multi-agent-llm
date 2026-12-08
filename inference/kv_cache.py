@@ -422,6 +422,17 @@ class KVCacheManager:
                     size += block.tensor[..., :count, :].numel() * 2
         return size
 
+    def gpu_prefix_tokens(self, backend, prompt):
+        """Nonmutating admission hint; caller must retain the prefix until begin().
+
+        CPU prefixes remain conservative because restoration/recomputation costs
+        may change when pending event measurements are collected.
+        """
+        match, length = self.lookup(identity(backend), prompt)
+        if match and length >= self.options.minimum_prefix_tokens and not self.prefix_bytes(match, length, cpu_only=True):
+            return length
+        return 0
+
     def restore_operations(self, entry, length, backend, requested):
         groups = entry.blocks[:(length + self.options.block_tokens - 1) // self.options.block_tokens]
         if not groups:

@@ -58,6 +58,9 @@ class OffloadState:
     copies: CopyStats = field(default_factory=CopyStats)
     pipeline: object = field(default=None, repr=False)
     base_gpu_required_bytes: int = 0
+    transfer_reserve_bytes: int = 256 * 1024**2
+    dequant_workspace_bytes: int = 0
+    execution_workspace_bytes: int = 256 * 1024**2
 
     def describe(self):
         return {"implementation": ("accelerate" if self.reference else
@@ -68,11 +71,23 @@ class OffloadState:
                 "admitted_host_bytes": self.host_required_bytes, "admitted_gpu_bytes": self.gpu_required_bytes}
 
 
+def request_workspace_bytes(config, prompt_tokens, dequant_bytes=0, attention_kernel="auto", gpu_attention=True):
+    workspace = max(256 * 1024**2, 8 * prompt_tokens * config.intermediate_size if gpu_attention else 0, dequant_bytes)
+    if attention_kernel == "auto" and gpu_attention:
+        # Measured Windows GQA SDPA peaks at 671 MiB for Q=1536 and
+        # 1144 MiB for Q=2048 (28 heads). Account for upcast/repeated QKV,
+        # not just the two FP32 attention matrices.
+        workspace = max(workspace, 8 * config.num_attention_heads * prompt_tokens**2
+                        + 32 * prompt_tokens * config.hidden_size + 64 * 1024**2)
+    return workspace
+
+
 def plan(model, config, options, gpu, context, host_available_bytes=None):
+    from .transfers import ParameterLayout
     layers = model.model.layers
-    sizes = [sum(p.numel() * 2 for p in layer.parameters()) for layer in layers]
-    total = sum(p.numel() * 2 for p in model.parameters())
-    largest_tensor = max(p.numel() * 2 for p in model.parameters())
+    sizes = [sum(p.nbytes for p in layer.parameters()) for layer in layers]
+    total = sum(p.nbytes for p in model.parameters())
+    largest_tensor = max(p.nbytes for p in model.parameters())
     cpu = set(options.cpu_layers)
     if not 0 <= options.ratio <= 1 or any(i < 0 or i >= len(layers) for i in cpu):
         raise ValueError("Expected a ratio in [0, 1] and valid zero-based CPU layer indices.")
@@ -86,6 +101,8 @@ def plan(model, config, options, gpu, context, host_available_bytes=None):
     host = DeviceBudget("cpu", memory.total, host_budget)
     kv = 2 * 2 * config.num_key_value_heads * (config.hidden_size // config.num_attention_heads) * context
     reserve = 256 * 1024**2
+    dequant_workspace = max((m.in_features * m.out_features * 2 for m in model.modules()
+                            if getattr(m, "bits", None) == "int8"), default=0)
     # Allow a full CPU prefill, including the unfused SDPA fallback. Only
     # one decoder layer's transient activations are live at a time.
     mlp = 4 * context * config.intermediate_size * 2
@@ -98,11 +115,13 @@ def plan(model, config, options, gpu, context, host_available_bytes=None):
         if count:
             offloaded.add(len(layers) - count)
         host_weights = sum(sizes[i] for i in offloaded)
-        resident = total - host_weights
+        resident = ParameterLayout(model, ((name, p) for name, p in model.named_parameters(remove_duplicate=False)
+            if not name.startswith("model.layers.") or int(name.split(".")[2]) not in offloaded),
+            independent=True).nbytes
         staging = max((sizes[i] for i in offloaded - cpu), default=0)
         if len(offloaded) < ceil(options.ratio * len(layers)):
             continue
-        gpu_workspace = max(reserve, mlp) if len(cpu) < len(layers) else reserve
+        gpu_workspace = max(reserve, mlp, dequant_workspace) if len(cpu) < len(layers) else reserve
         gpu_required = resident + staging + kv * (len(layers) - len(cpu)) + gpu_workspace
         if gpu_required > gpu.budget_bytes:
             continue
@@ -113,11 +132,15 @@ def plan(model, config, options, gpu, context, host_available_bytes=None):
                                     "cpu" if i in cpu else gpu.device_id, size) for i, size in enumerate(sizes)]
         state = OffloadState(host, placement, resident, host_weights, staging, options.accelerate_reference,
                              host_required, gpu_required)
+        state.dequant_workspace_bytes = dequant_workspace
+        state.execution_workspace_bytes = gpu_workspace
+        if dequant_workspace > reserve:
+            state.transfer_reserve_bytes = gpu_workspace + kv * (len(layers) - len(cpu))
         state.base_gpu_required_bytes = gpu_required
         if options.transfers is not None:
             from .transfers import staging_configuration
             size, slots, _ = staging_configuration(model, state, gpu, options.transfers)
-            state.gpu_required_bytes = max(gpu_required, resident + size * slots + 256 * 1024**2)
+            state.gpu_required_bytes = max(gpu_required, resident + size * slots + state.transfer_reserve_bytes)
             state.staging_bytes = size * slots
         return state
     raise CapacityError("GPU budget cannot hold embeddings, output head, staging layer, KV and workspace reserve.")
@@ -182,7 +205,7 @@ def checkpoint_directory(source, revision):
     return directory
 
 
-def checkpoint_tensors(directory, parameter_targets=None, materialize=False, cancelled=None):
+def checkpoint_tensors(directory, parameter_targets=None, materialize=False, cancelled=None, include_names=None):
     index = directory / "model.safetensors.index.json"
     shards = (sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
               if index.is_file() else ["model.safetensors"])
@@ -193,6 +216,8 @@ def checkpoint_tensors(directory, parameter_targets=None, materialize=False, can
             header_size = int.from_bytes(reader.read(8), "little")
             header = json.loads(reader.read(header_size))
             for name in archive.keys():
+                if include_names is not None and name not in include_names:
+                    continue
                 target = (parameter_targets or {}).get(name)
                 if materialize and target is None:
                     if header[name]["dtype"] != "BF16":
@@ -253,9 +278,14 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None, res
         source, revision=revision, trust_remote_code=False)
     if config.model_type not in {"qwen2", "llama"}:
         raise ValueError("Layer offloading supports Qwen2 and Llama decoder architectures.")
+    quantization = getattr(host_model, "weight_quantization", None)
     with init_empty_weights(include_buffers=False):
         model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
     model.tie_weights()
+    if quantization is not None:
+        from .quantization import prepare_model
+        prepare_model(model, quantization)
+        model.weight_quantization = quantization
     state = plan(model, config, options, gpu, min(context, config.max_position_embeddings),
                  host_available_bytes=options.host_budget_bytes if host_model is not None else None)
     if host_model is None:
@@ -266,44 +296,68 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None, res
     for layer in state.layers:
         device_map[f"model.layers.{layer.index}"] = layer.weight_device
 
+    def target_for(name):
+        module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
+        return device_map[module]
+
+    # A model's immutable resident weights occupy one allocation on the copy
+    # stream. Eviction releases the entire segment, independently of the small
+    # retained KV allocations on the compute stream.
+    from .transfers import ParameterLayout
+    resident_layout = ParameterLayout(model, ((name, p) for name, p in model.named_parameters(remove_duplicate=False)
+        if target_for(name) != "cpu"), independent=True)
+    allocation_stream = resources.copy_stream if resources else torch.cuda.Stream(device=device)
+    with torch.cuda.stream(allocation_stream):
+        resident_storage = torch.empty(resident_layout.elements, dtype=torch.bfloat16, device=device)
+    model._resident_weight_storage = resident_storage
+    model._resident_weight_stream = allocation_stream
+    resident_views = resident_layout.views(resident_storage)
+
+    def place_weight(name, tensor, cached=None):
+        output = resident_views[name]
+        with torch.cuda.stream(allocation_stream):
+            count = cached.elements if cached else 0
+            if cached is not None:
+                cached.wait_start = torch.cuda.Event(enable_timing=True)
+                cached.wait_end = torch.cuda.Event(enable_timing=True)
+                cached.wait_start.record()
+                allocation_stream.wait_event(cached.ready)
+                cached.wait_end.record()
+                output.reshape(-1)[:count].copy_(cached.tensor.reshape(-1)[:count], non_blocking=True)
+            source = tensor.reshape(-1)[count:]
+            destination = output.reshape(-1)[count:]
+            if resources and resources.options.pinned:
+                resources.copy(source, destination)
+                resources.switch_bytes += source.nbytes
+            else:
+                destination.copy_(source)
+        state.copies.placement_h2d_bytes += source.nbytes
+        return output
+
     if host_model is not None:
         copied = {}
         for name, tensor in host_model.named_parameters(remove_duplicate=False):
-            module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
-            target = device_map[module]
+            target = target_for(name)
             identity = (tensor.data_ptr(), target)
             if identity not in copied:
                 if target != "cpu":
                     started = perf_counter()
                     cached = (prefetched or {}).get(tensor.data_ptr())
-                    if cached is not None:
-                        with torch.cuda.stream(resources.copy_stream):
-                            cached.wait_start = torch.cuda.Event(enable_timing=True)
-                            cached.wait_end = torch.cuda.Event(enable_timing=True)
-                            cached.wait_start.record()
-                            resources.copy_stream.wait_event(cached.ready)
-                            cached.wait_end.record()
-                            output = cached.tensor
-                            remaining = tensor.reshape(-1)[cached.elements:]
-                            resources.copy(remaining, output.reshape(-1)[cached.elements:])
-                            resources.switch_bytes += remaining.nbytes
-                        copied[identity] = output
-                    else:
-                        copied[identity] = (resources.switch_copy(tensor, target)
-                                            if resources and resources.options.pinned else tensor.to(target))
+                    copied[identity] = place_weight(name, tensor, cached)
                     state.copies.placement_h2d_ms += (perf_counter() - started) * 1000
-                    state.copies.placement_h2d_bytes += tensor.nbytes - (cached.elements * 2 if cached else 0)
                 else:
                     copied[identity] = tensor
             set_module_tensor_to_device(model, name, target, value=copied[identity])
     else:
         # Materialize one checkpoint tensor at a time.
         for name, tensor in checkpoint_tensors(directory):
-            module = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name.rsplit(".", 1)[0]
-            target = device_map[module]
+            target = target_for(name)
             if target == "cpu":
                 tensor = tensor.clone()
+            else:
+                tensor = place_weight(name, tensor)
             set_module_tensor_to_device(model, name, target, value=tensor)
+    torch.cuda.current_stream(device).wait_stream(allocation_stream)
     model.tie_weights()
     if any(p.is_meta for p in model.parameters()):
         raise ValueError("Incomplete checkpoint: some weights were not loaded.")
@@ -313,7 +367,7 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None, res
     if options.accelerate_reference:
         model = dispatch_model(model, device_map, main_device=gpu.device_id, skip_keys=["past_key_values"])
     else:
-        staging = {}
+        staging = None
         if resources is not None and any(p.weight_device == "cpu" and p.execution_device != "cpu" for p in state.layers):
             from .transfers import LayerPipeline
             state.pipeline = LayerPipeline(model, state, resources, host_layers, gpu)
@@ -322,11 +376,18 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None, res
                 continue
             index = placement.index
             block = model.model.layers[index]
-            if placement.execution_device != "cpu" and not staging and state.pipeline is None:
-                staging = {k: torch.empty_like(p, device=device) for k, p in block.named_parameters()}
+            if placement.execution_device != "cpu" and staging is None and state.pipeline is None:
+                from .transfers import ParameterLayout
+                staging = torch.empty(max(ParameterLayout(model.model.layers[p.index]).elements for p in state.layers
+                    if p.weight_device == "cpu" and p.execution_device != "cpu"), dtype=torch.bfloat16, device=device)
+            if placement.execution_device != "cpu" and state.pipeline is None:
+                from .transfers import ParameterLayout
+                staged_views = ParameterLayout(block).views(staging)
+            else:
+                staged_views = {}
             next_cpu = index + 1 < len(state.layers) and state.layers[index + 1].execution_device == "cpu"
             output_device = torch.device("cpu") if next_cpu else device
-            model.model.layers[index] = PlacedLayer(block, placement, device, output_device, staging, state)
+            model.model.layers[index] = PlacedLayer(block, placement, device, output_device, staged_views, state)
         if state.pipeline is not None:
             state.pipeline.install(model)
     return model.requires_grad_(False).eval(), state

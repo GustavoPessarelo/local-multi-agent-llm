@@ -52,6 +52,8 @@ def validate_successors(hints):
             raise ValueError("Invalid successor parent agent.")
         if depth > 1 and not hint.get("parent_agent_id"):
             raise ValueError("Reachable successors beyond one hop must identify their parent agent.")
+        if "role" in hint and (not isinstance(hint["role"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", hint["role"])):
+            raise ValueError("Invalid successor precision role.")
     return hints
 
 
@@ -203,7 +205,7 @@ class PartialModel:
 
     @property
     def transferred(self):
-        return sum(w.elements * 2 for w in self.weights.values())
+        return sum(w.elements * w.tensor.element_size() for w in self.weights.values())
 
 
 class GraphScheduler:
@@ -400,9 +402,10 @@ class GraphScheduler:
                 continue
             if weight is None and (source.nbytes > spare or partial.bytes + source.nbytes > self.options.max_prefetch_bytes):
                 continue
-            count = min(source.numel() - (weight.elements if weight else 0), self.options.chunk_bytes // 2)
-            duration = count * 2 / self.bandwidth
-            host_cost = (count * 2 / self.host_copy_bytes_per_ms
+            itemsize = source.element_size()
+            count = min(source.numel() - (weight.elements if weight else 0), self.options.chunk_bytes // itemsize)
+            duration = count * itemsize / self.bandwidth
+            host_cost = (count * itemsize / self.host_copy_bytes_per_ms
                          if self.host_copy_bytes_per_ms and not pinned else 0.)
             utility = (prediction.probability * min(duration, window_ms)
                        - (1 - prediction.probability) * duration - .05 * duration - host_cost)
@@ -426,18 +429,18 @@ class GraphScheduler:
                     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
                     start.record()
                     before = resource.host_stage_ms
-                    self.totals["attempted_prefetch_h2d_bytes"] += count * 2
+                    self.totals["attempted_prefetch_h2d_bytes"] += count * itemsize
                     resource.copy(source.reshape(-1)[weight.elements:weight.elements + count],
                                   weight.tensor.reshape(-1)[weight.elements:weight.elements + count], self.stream)
                     host_ms = resource.host_stage_ms - before
                     self.totals["prefetch_host_staging_ms"] += host_ms
-                    if host_ms > .001 and count * 2 >= self.options.chunk_bytes // 2:
-                        self.host_copy_bytes_per_ms = count * 2 / host_ms
+                    if host_ms > .001 and count * itemsize >= self.options.chunk_bytes // 2:
+                        self.host_copy_bytes_per_ms = count * itemsize / host_ms
                     end.record()
                 weight.elements += count
                 weight.ready = end
                 partial.timings.append((start, end))
-                self.totals["speculative_h2d_bytes"] += count * 2
+                self.totals["speculative_h2d_bytes"] += count * itemsize
                 self.totals["prefetch_chunks"] += 1
                 self.totals["peak_speculative_allocated_bytes"] = max(
                     self.totals["peak_speculative_allocated_bytes"], self.allocated_bytes)
