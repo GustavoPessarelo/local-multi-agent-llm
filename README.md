@@ -948,9 +948,11 @@ with differently scoped device-event or cold-start measurements.
 On this workstation the Step 8 installation attempt created Ubuntu 24.04 WSL2
 and verified RTX 5070 access. Native engine installation was blocked when the
 WSL virtual disk exhausted C: and remounted read-only (vLLM: EIO;
-TensorRT-LLM: EROFS). Relocation to `data/wsl/Ubuntu-24.04` recovered host disk
-space but did not return a usable Linux environment during the bounded setup
-attempt. Native backends have not been execution-validated here; their choices
+TensorRT-LLM: EROFS). Relocation to `data/wsl/Ubuntu-24.04` completed and recovered
+host disk space. One final installation retry per environment was capped at
+240 seconds; both ended before dependency installation completed. These are
+incomplete installations, not evidence that the GPU or models are unsupported.
+Native backends have not been execution-validated here; their choices
 return an explicit unavailable error until the isolated services are installed
 and started. Windows PyTorch serving remains available. The two PyTorch
 measurement files are in the ignored `data/inference/step8/` directory; no
