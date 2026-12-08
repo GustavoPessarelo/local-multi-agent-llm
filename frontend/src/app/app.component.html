@@ -31,7 +31,7 @@
       <div class="title-block"><small>{{ project?.name || 'Projeto local' }} / CONVERSA</small><input class="title-input" [(ngModel)]="editingConversationTitle" (keydown)="titleKeydown($event)" (blur)="renameConversation()" [disabled]="!conversation || busy"></div>
       <div class="top-actions chat-controls">
         <select [(ngModel)]="selectedChatFlowId" [disabled]="busy" title="Flow da conversa"><option [ngValue]="null">Agente único</option><option *ngFor="let flow of flows" [ngValue]="flow.id">Flow · {{ flow.name }}</option></select>
-        <select [(ngModel)]="model" [disabled]="busy"><option *ngFor="let item of models" [value]="item">{{ item }}</option></select>
+        <select [(ngModel)]="model" [disabled]="busy" aria-label="Backend e modelo" title="Backend / modelo"><option *ngFor="let item of models" [value]="item">{{ item }}</option></select>
       </div>
     </header>
     <div class="messages">

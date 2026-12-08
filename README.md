@@ -889,6 +889,73 @@ cd ..
 
 ## Estrutura
 
+### Alternative inference engines (Step 8)
+
+The local gateway (`python -m inference.gateway`) keeps `/v1/models` and
+`/v1/chat/completions`, including streaming, cancellation and usage. Configure
+loopback engine endpoints and public-to-native model IDs in
+`inference/engines.example.json`. The existing conversation and per-agent model
+selectors expose `pytorch/…`, `vllm/…` and `trtllm/…` choices. Original Qwen IDs
+remain PyTorch aliases. Unavailable engines return 503; precision/backend never
+changes silently. `/health` lists engine readiness. Start only one GPU engine
+at a time for comparisons; the gateway does not load models or schedule agents.
+
+Keep the Windows `.venv-inference` unchanged. In Ubuntu WSL2, install each native
+engine separately (Python 3.12, CUDA-capable driver, `python3-venv`, `libnuma1`
+and OpenMPI development libraries):
+
+```bash
+python3 -m venv /opt/local-agent-vllm
+/opt/local-agent-vllm/bin/pip install -r inference/requirements-vllm.txt
+python3 -m venv /opt/local-agent-trtllm
+/opt/local-agent-trtllm/bin/pip install --extra-index-url https://pypi.nvidia.com -r inference/requirements-trtllm.txt
+
+# Run from the mounted repository, using the existing local checkpoints.
+/opt/local-agent-vllm/bin/python -m inference.native vllm --size 3b
+# Stop vLLM before launching TensorRT-LLM:
+/opt/local-agent-trtllm/bin/python -m inference.native trtllm --size 3b
+```
+
+`inference.native` uses native BF16 execution, context 2048, maximum three
+concurrent sequences and one visible GPU. vLLM uses eager execution and a 0.67
+GPU memory fraction; the 7B BF16 configuration requests 10 GB native CPU weight
+offload. TensorRT-LLM uses its optimized PyTorch executor, not our custom engine,
+with native inflight batching/KV management. Its 7B BF16 weights exceed this
+GPU's memory; successful deployment requires a supported native quantized
+checkpoint/engine or offload configuration. No equivalence to our packed
+Step 7 artifacts is assumed. Pass supported engine-specific flags after `--`
+for native quantization, cache or kernel settings, or use `--checkpoint` for a
+compatible prequantized checkpoint. TensorRT engine directories also require
+the native `--tokenizer` option. Adjust the gateway's native model ID to match
+the engine's `/v1/models` response.
+
+Start our existing server on port 1237 (append `--port 1237` to its usual
+command), then start the gateway on 1235. Django and Angular keep their existing
+addresses. External engine dependencies and caches are isolated in WSL; no
+Windows PyTorch package upgrade is needed.
+
+The small direct comparison is `python -m experiments.engines --backend NAME
+--model MODEL --pid SERVER_PID --configuration DESCRIPTION --output FILE`.
+Run it in the server's OS/environment, using `--url` for the selected endpoint.
+It excludes one warmup, measures two serial 32-token requests and three
+concurrent requests, and samples RSS and device VRAM every 20 ms. TTFT and TPOT
+are HTTP text-stream timings with actual completion token counts; buffered
+text prevents exact device token timing. RSS sums the server process tree
+(shared pages may be counted repeatedly); VRAM includes display allocations.
+Warm workload peaks exclude checkpoint loading. Do not compare these values
+with differently scoped device-event or cold-start measurements.
+
+On this workstation the Step 8 installation attempt created Ubuntu 24.04 WSL2
+and verified RTX 5070 access. Native engine installation was blocked when the
+WSL virtual disk exhausted C: and remounted read-only (vLLM: EIO;
+TensorRT-LLM: EROFS). Relocation to `data/wsl/Ubuntu-24.04` recovered host disk
+space but did not return a usable Linux environment during the bounded setup
+attempt. Native backends have not been execution-validated here; their choices
+return an explicit unavailable error until the isolated services are installed
+and started. Windows PyTorch serving remains available. The two PyTorch
+measurement files are in the ignored `data/inference/step8/` directory; no
+native performance numbers are inferred from them.
+
 ```text
 backend/             Django, API, worker, memória, tools e persistência
 frontend/            Angular e editor visual de flows

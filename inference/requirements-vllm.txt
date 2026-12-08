@@ -1,0 +1,2 @@
+# Linux/WSL only; install in a separate environment, never .venv-inference.
+vllm==0.35.0
