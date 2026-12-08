@@ -1,9 +1,11 @@
-"""Model registry and synchronous shared CPU/CUDA residency."""
+"""Model registry with shared CPU/CUDA residency and speculative preparation."""
 import gc
 import json
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import RLock
+from threading import Event, Lock, RLock, Timer
 from time import perf_counter
 
 import psutil
@@ -17,6 +19,7 @@ from .offload import OffloadOptions, load_cpu_model, load_offloaded, plan
 from .pytorch_backend import PyTorchBackend
 from .telemetry import MemorySampler, elapsed_ms, record_metrics
 from .transfers import TransferOptions, TransferResources
+from .scheduling import GraphScheduler, SchedulerOptions
 
 
 @dataclass(frozen=True)
@@ -48,11 +51,15 @@ class ModelEntry:
     backend: object = None
     gpu_charge: int = 0
     gpu_restore_bytes: int = 0
+    gpu_restore_ms: float = 0
     host_last_used: int = 0
     gpu_last_used: int = 0
     hits: int = 0
     disk_loads: int = 0
     host_layers: object = None
+    template: object = None
+    loading: object = None
+    load_cancel: object = None
 
 
 def victim(entries, policy, tier):
@@ -82,9 +89,12 @@ class RegistryModel:
 
 
 class ModelRegistry:
-    def __init__(self, specs, gpu_budget_bytes, host_budget_bytes, policy="lru", metrics_path=None, transfers=None):
-        if policy not in {"on-demand", "lru", "lfu", "cost"}:
-            raise ValueError("Expected on-demand, lru, lfu or cost residency policy.")
+    def __init__(self, specs, gpu_budget_bytes, host_budget_bytes, policy="lru", metrics_path=None, transfers=None,
+                 scheduler_options=None, oracle=None):
+        if policy not in {"on-demand", "lru", "lfu", "cost", "capacity", "graph", "graph-prefetch", "oracle"}:
+            raise ValueError("Unsupported residency policy.")
+        if policy == "oracle" and oracle is None:
+            raise ValueError("The offline oracle requires an explicit controlled trace.")
         if not specs or len({s.id for s in specs}) != len(specs):
             raise ValueError("Model IDs must be nonempty and unique.")
         self.specs = specs
@@ -92,6 +102,15 @@ class ModelRegistry:
         self.policy, self.metrics_path = policy, metrics_path
         self.transfer_options = transfers
         self.resources = None
+        self.scheduler = GraphScheduler(self, scheduler_options or SchedulerOptions()) if policy.startswith("graph") else None
+        self.oracle = oracle
+        self.host_executor = None
+        self.active_entry = None
+        self.maintenance_timer = None
+        self.timer_guard = Lock()
+        self.closed = False
+        # Reservation hook for future jointly managed resources. No persistent KV state exists here.
+        self.external_gpu_reserve_bytes = 0
         self.lock = RLock()
         self.entries, self.aliases = {}, {}
         self.clock = 0
@@ -104,6 +123,7 @@ class ModelRegistry:
         with self.lock:
             if self.aliases:
                 return
+            self.closed = False
             self.monitor.initialize_device()
             available = psutil.virtual_memory().available
             if not 0 < self.host_budget_bytes <= available:
@@ -141,6 +161,8 @@ class ModelRegistry:
                         # Reject impossible configurations before admitting any weights.
                         self._placement(entry, skeleton)
                         self.entries[spec.key] = entry
+                        if self.policy == "graph-prefetch":
+                            entry.template = skeleton
                         del skeleton
                     self.aliases[spec.id] = entry
                 record_metrics("registry_load", self.capabilities(), self.metrics_path)
@@ -153,6 +175,136 @@ class ModelRegistry:
 
     def resolve(self, model_id):
         return RegistryModel(self, self.aliases[model_id], model_id)
+
+    def _victim(self, entries, tier, required=0):
+        if tier == "gpu" and required and (self.scheduler or self.policy == "capacity"):
+            incompatible = [e for e in entries if e.gpu_charge + required + self.external_gpu_reserve_bytes > self.gpu_budget_bytes]
+            if incompatible:
+                entries = incompatible
+        if self.scheduler:
+            return min(entries, key=lambda e: (self.scheduler.retention(e, tier),
+                                               getattr(e, f"{tier}_last_used"), e.spec.id))
+        return victim(entries, self.policy, tier)
+
+    def _host_present(self, entry):
+        return entry.host_model is not None or entry.loading is not None
+
+    def _finish_host(self, entry, wait=False):
+        future = entry.loading
+        if future is None:
+            return entry.host_model is not None
+        if not wait and not future.done():
+            return False
+        try:
+            model = future.result()
+            if entry.load_cancel.is_set():
+                raise CancelledError()
+            entry.host_model = model
+            if entry.host_layers:
+                entry.host_layers.bind(model)
+            entry.disk_loads += 1
+            self.counters["disk_loads"] += 1
+            if self.scheduler:
+                self.scheduler.totals["host_prefetch_completed"] += 1
+            return True
+        except Exception as exc:
+            if entry.host_layers:
+                entry.host_layers.close()
+                entry.host_layers = None
+            if self.scheduler:
+                self.scheduler.totals["host_prefetch_cancelled" if isinstance(exc, CancelledError) else "host_prefetch_failed"] += 1
+            return False
+        finally:
+            entry.loading = entry.load_cancel = None
+
+    def _load_host(self, entry, speculative=False):
+        if entry.host_model is not None:
+            return True
+        if entry.loading is not None:
+            return self._finish_host(entry, wait=not speculative)
+        if speculative and not Path(entry.spec.source).is_dir():
+            self.scheduler.totals["skip_uncached_checkpoint"] += 1
+            return False
+        if entry.template is not None:
+            skeleton = deepcopy(entry.template)
+        else:
+            with init_empty_weights(include_buffers=False):
+                skeleton = AutoModelForCausalLM.from_config(entry.config, dtype=torch.bfloat16, attn_implementation="sdpa")
+            skeleton.tie_weights()
+        _, _, placement, required = self._placement(entry, skeleton)
+        targets = None
+        if self.resources:
+            entry.host_layers, targets = self.resources.prepare_host(skeleton, placement)
+        try:
+            self._make_host_room(entry, required, speculative)
+            if entry.host_layers:
+                targets.update(entry.host_layers.materialize_pageable())
+            if speculative:
+                if self.host_executor is None:
+                    self.host_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-host-loader")
+                entry.load_cancel = Event()
+                entry.loading = self.host_executor.submit(load_cpu_model, entry.spec.source, entry.spec.revision,
+                                                         entry.config, targets, skeleton, entry.load_cancel)
+                self._ensure_maintenance()
+                self.scheduler.totals["host_prefetch_started"] += 1
+                return False
+            model = load_cpu_model(entry.spec.source, entry.spec.revision, entry.config, targets, skeleton)
+        except BaseException:
+            if entry.host_layers:
+                entry.host_layers.close()
+                entry.host_layers = None
+            raise
+        if entry.host_layers:
+            entry.host_layers.bind(model)
+        entry.host_model = model
+        entry.disk_loads += 1
+        self.counters["disk_loads"] += 1
+        return True
+
+    def prepare_host_speculative(self, entry):
+        try:
+            return self._load_host(entry, speculative=True)
+        except CapacityError:
+            self.scheduler.totals["skip_host_capacity"] += 1
+            return False
+
+    def _cancel_host_prefetches(self, except_key=None, wait=False):
+        for entry in self.entries.values():
+            if entry.loading is not None and entry.spec.key != except_key:
+                entry.load_cancel.set()
+                if wait:
+                    self._finish_host(entry, wait=True)
+
+    def _poll_host_prefetches(self):
+        for entry in self.entries.values():
+            if entry.loading is not None:
+                self._finish_host(entry)
+
+    def _ensure_maintenance(self):
+        with self.timer_guard:
+            if self.maintenance_timer is None and not self.closed:
+                timer = Timer(1, self._maintain)
+                timer.daemon = True
+                self.maintenance_timer = timer
+                timer.start()
+
+    def _maintain(self):
+        with self.timer_guard:
+            self.maintenance_timer = None
+        if self.closed:
+            return
+        if self.lock.acquire(blocking=False):
+            try:
+                self._poll_host_prefetches()
+                if self.scheduler:
+                    self.scheduler.expire()
+                pending = any(e.loading for e in self.entries.values()) or (self.scheduler and self.scheduler.partial)
+            finally:
+                self.lock.release()
+        else:
+            pending = True
+        if not self.closed and pending:
+            self._ensure_maintenance()
 
     def _placement(self, entry, model):
         spec = entry.spec
@@ -190,6 +342,13 @@ class ModelRegistry:
                        self.metrics_path)
 
     def _drop_host(self, entry):
+        if self.scheduler:
+            self.scheduler.candidates.pop(entry.spec.key, None)
+        if self.scheduler and self.scheduler.partial and self.scheduler.partial.key == entry.spec.key:
+            self.scheduler.discard("host_eviction")
+        if entry.loading is not None:
+            entry.load_cancel.set()
+            self._finish_host(entry, wait=True)
         self._drop_gpu(entry)
         entry.host_model = None
         if entry.host_layers is not None:
@@ -198,13 +357,13 @@ class ModelRegistry:
         gc.collect()
         self.counters["host_evictions"] += 1
 
-    def _make_host_room(self, entry, required):
-        while (sum(e.weight_bytes for e in self.entries.values() if e.host_model is not None)
+    def _make_host_room(self, entry, required, speculative=False):
+        while (sum(e.weight_bytes for e in self.entries.values() if self._host_present(e))
                + required + self._pool_host_overhead() > self.host_budget_bytes):
-            candidates = [e for e in self.entries.values() if e is not entry and e.host_model is not None]
-            if not candidates:
+            candidates = [e for e in self.entries.values() if e is not entry and e is not self.active_entry and self._host_present(e)]
+            if not candidates or speculative:
                 raise CapacityError("Host memory cannot admit the requested model and workspace.")
-            self._drop_host(victim(candidates, self.policy, "host"))
+            self._drop_host(self._victim(candidates, "host"))
 
     def _pool_host_overhead(self):
         if self.resources is None:
@@ -216,7 +375,7 @@ class ModelRegistry:
         started = perf_counter()
         before = dict(self.counters)
         gpu_hit = entry.backend is not None
-        host_hit = entry.host_model is not None
+        host_hit = self._host_present(entry)
         self.counters["gpu_hits" if gpu_hit else "gpu_misses"] += 1
         self.counters["host_hits" if host_hit else "host_misses"] += 1
         if self.policy == "on-demand":
@@ -225,31 +384,10 @@ class ModelRegistry:
                     self._drop_gpu(other)
         h2d_bytes = 0
         activation_copy_ms = 0.0
-        if not host_hit:
-            # Include transient loading room and CPU request workspace.
-            with init_empty_weights(include_buffers=False):
-                skeleton = AutoModelForCausalLM.from_config(entry.config, dtype=torch.bfloat16, attn_implementation="sdpa")
-            skeleton.tie_weights()
-            _, _, placement, required = self._placement(entry, skeleton)
-            targets = None
-            if self.resources:
-                entry.host_layers, targets = self.resources.prepare_host(skeleton, placement)
-            del skeleton
-            try:
-                self._make_host_room(entry, required)
-                if entry.host_layers is not None:
-                    targets.update(entry.host_layers.materialize_pageable())
-                model = load_cpu_model(entry.spec.source, entry.spec.revision, entry.config, targets)
-            except BaseException:
-                if entry.host_layers is not None:
-                    entry.host_layers.close()
-                    entry.host_layers = None
-                raise
-            if entry.host_layers is not None:
-                entry.host_layers.bind(model)
-            entry.host_model = model
-            entry.disk_loads += 1
-            self.counters["disk_loads"] += 1
+        if entry.loading is not None:
+            self._finish_host(entry, wait=True)
+        if entry.host_model is None:
+            self._load_host(entry)
         if cancelled.is_set():
             return None
         if entry.backend is None:
@@ -257,13 +395,18 @@ class ModelRegistry:
             # Retained master weights plus this request's CPU workspace must fit.
             extra = host_required - entry.weight_bytes
             self._make_host_room(entry, extra)
-            while sum(e.gpu_charge for e in self.entries.values()) + state.gpu_required_bytes > self.gpu_budget_bytes:
+            while (sum(e.gpu_charge for e in self.entries.values()) + state.gpu_required_bytes
+                   + self.external_gpu_reserve_bytes > self.gpu_budget_bytes):
                 candidates = [e for e in self.entries.values() if e is not entry and e.backend is not None]
-                self._drop_gpu(victim(candidates, self.policy, "gpu"))
+                if not candidates:
+                    raise CapacityError("GPU reservations cannot admit this model.")
+                self._drop_gpu(self._victim(candidates, "gpu", state.gpu_required_bytes))
+            partial = self.scheduler.take(entry) if self.scheduler else None
             if self.resources:
                 from .transfers import staging_configuration
                 size, slots, _ = staging_configuration(entry.host_model, state, gpu, self.transfer_options)
-                free_budget = self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values()) - state.gpu_required_bytes
+                free_budget = (self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values())
+                               - state.gpu_required_bytes - self.external_gpu_reserve_bytes)
                 self.resources.device_pool.trim(free_budget, size // 2, slots if self.transfer_options.packed else 0)
                 self.resources.begin_switch()
             copy_started = perf_counter()
@@ -272,7 +415,7 @@ class ModelRegistry:
             try:
                 backend.model, backend.offload_state = load_offloaded(
                     entry.spec.source, entry.spec.revision, gpu, entry.spec.context_limit, options, entry.host_model,
-                    self.resources, entry.host_layers,
+                    self.resources, entry.host_layers, partial.weights if partial else None,
                 )
                 if self.resources and self.transfer_options.pinned:
                     switch_timing = self.resources.finish_switch()
@@ -280,6 +423,11 @@ class ModelRegistry:
                     switch_timing = None
                     torch.cuda.synchronize()
             except BaseException:
+                if partial:
+                    self.resources.copy_stream.synchronize()
+                    if self.scheduler.stream:
+                        self.scheduler.stream.synchronize()
+                    self.scheduler.discard("activation_failure", partial)
                 backend.model = backend.offload_state = None
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -287,6 +435,7 @@ class ModelRegistry:
             activation_copy_ms = (switch_timing["device_h2d_ms"] if switch_timing
                                   else backend.offload_state.copies.placement_h2d_ms)
             activation_build_ms = elapsed_ms(copy_started)
+            prefetched_bytes, prefetch_wait_ms = self.scheduler.consumed(partial) if self.scheduler else (0, 0.)
             backend.tokenizer = entry.tokenizer
             backend.context_limit = min(entry.spec.context_limit, entry.config.max_position_embeddings)
             backend.placement = ModelPlacement(entry.spec.key, (gpu, self.host))
@@ -298,7 +447,9 @@ class ModelRegistry:
             entry.backend = backend
             entry.gpu_charge = state.gpu_required_bytes
             h2d_bytes = backend.offload_state.copies.placement_h2d_bytes
-            entry.gpu_restore_bytes = h2d_bytes
+            entry.gpu_restore_bytes = h2d_bytes + prefetched_bytes
+            restore_ms = activation_build_ms + (prefetched_bytes / self.scheduler.bandwidth if self.scheduler else 0.)
+            entry.gpu_restore_ms = .8 * entry.gpu_restore_ms + .2 * restore_ms if entry.gpu_restore_ms else restore_ms
         else:
             state = entry.backend.offload_state
             self._make_host_room(entry, state.host_required_bytes - state.resident_host_bytes)
@@ -308,6 +459,8 @@ class ModelRegistry:
         return {"model_switch_ms": elapsed_ms(started), "gpu_cache_hit": gpu_hit, "host_cache_hit": host_hit,
                 "activation_h2d_weight_bytes": h2d_bytes, "activation_h2d_ms": activation_copy_ms,
                 "activation_build_ms": activation_build_ms if not gpu_hit else 0.0,
+                "prefetched_weight_bytes": prefetched_bytes if not gpu_hit else 0,
+                "prefetch_wait_ms": prefetch_wait_ms if not gpu_hit else 0.,
                 **({"switch_transfer": switch_timing} if not gpu_hit and switch_timing else {}),
                 "policy": self.policy, "disk_loads_for_model": entry.disk_loads,
                 **{key: self.counters[key] - before[key] for key in self.counters}}
@@ -318,10 +471,25 @@ class ModelRegistry:
         memory = MemorySampler(self.monitor._device_used)
         with self.lock:
             switch = None
+            result = None
+            graph_metrics = None
+            self.active_entry = entry
             try:
                 with memory:
                     if cancelled.is_set():
+                        if self.scheduler:
+                            self.scheduler.discard("cancelled")
+                            self._cancel_host_prefetches(wait=True)
                         return GenerationResult("", "cancelled", {"prompt_tokens": len(prompt), "generated_tokens": 0}, [])
+                    if self.scheduler:
+                        self._poll_host_prefetches()
+                        self._cancel_host_prefetches(except_key=entry.spec.key)
+                        self.scheduler.begin(trace, entry)
+                    if self.oracle is not None:
+                        desired = self.oracle.select(entry.spec.id, {e.spec.id for e in self.entries.values() if e.backend})
+                        for other in self.entries.values():
+                            if other.backend and other.spec.id not in desired:
+                                self._drop_gpu(other)
                     ready_started = perf_counter()
                     switch = self._activate(entry, cancelled)
                     if switch is None:
@@ -330,10 +498,14 @@ class ModelRegistry:
                     if pipeline:
                         evictions = self.counters["gpu_evictions"]
                         slots, required = pipeline.request_budget(len(prompt), options.max_tokens)
-                        while sum(e.gpu_charge for e in self.entries.values() if e is not entry) + required > self.gpu_budget_bytes:
+                        while (sum(e.gpu_charge for e in self.entries.values() if e is not entry) + required
+                               + self.external_gpu_reserve_bytes > self.gpu_budget_bytes):
                             candidates = [e for e in self.entries.values() if e is not entry and e.backend is not None]
-                            self._drop_gpu(victim(candidates, self.policy, "gpu"))
-                        free_budget = self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values() if e is not entry) - required
+                            if not candidates:
+                                raise CapacityError("GPU reservations cannot admit request staging.")
+                            self._drop_gpu(self._victim(candidates, "gpu", required))
+                        free_budget = (self.gpu_budget_bytes - sum(e.gpu_charge for e in self.entries.values() if e is not entry)
+                                       - required - self.external_gpu_reserve_bytes)
                         self.resources.device_pool.trim(free_budget, pipeline.stage_size // 2,
                                                         max(0, slots - len(pipeline.slots)) if pipeline.options.packed else 0)
                         pipeline.resize(slots)
@@ -341,7 +513,8 @@ class ModelRegistry:
                         switch["gpu_evictions"] += self.counters["gpu_evictions"] - evictions
                         switch["model_switch_ms"] = elapsed_ms(ready_started)
                     activation_peaks = self.monitor._allocator_stats()
-                    result = entry.backend.generate(prompt, options, trace, cancelled, emit)
+                    observer = (lambda tokens, ms, done: self.scheduler.observe(entry, options, tokens, ms, done)) if self.scheduler and trace.successors else None
+                    result = entry.backend.generate(prompt, options, trace, cancelled, emit, on_token=observer)
                     if self.resources and pipeline is None:
                         result.metrics["transfers"] = {
                             "copy_device_ms": 0.0, "exposed_copy_wait_ms": 0.0, "layer_compute_span_ms": 0.0,
@@ -363,11 +536,16 @@ class ModelRegistry:
                     raise CapacityError("Shared CUDA memory budget exhausted during model activation.") from exc
                 raise
             finally:
+                if self.scheduler and self.scheduler.trace is trace:
+                    graph_metrics = self.scheduler.finish(entry, result, cancelled.is_set() or result is None)
+                self.active_entry = None
                 gc.collect()
         result.metrics.update(memory.peaks_dict())
         result.metrics["residency"] = switch
         if self.resources:
             result.metrics["transfer_resources"] = self.resources.metrics()
+        if graph_metrics is not None:
+            result.metrics["graph_scheduler"] = graph_metrics
         record_metrics("registry_request", result.metrics, self.metrics_path)
         return result
 
@@ -381,17 +559,32 @@ class ModelRegistry:
                         "transformers": transformers.__version__, "gpu": self.monitor.gpu_name,
                         "compute_capability": self.monitor.compute_capability},
             **({"transfer_options": asdict(self.transfer_options)} if self.transfer_options else {}),
+            **({"scheduler_options": asdict(self.scheduler.options)} if self.scheduler else {}),
             "counters": dict(self.counters)}
 
     def memory_stats(self):
         with self.lock:
+            self._poll_host_prefetches()
             return {**self.monitor.memory_stats(),
                     **(self.resources.metrics() if self.resources else {}),
-                    "host_weight_bytes": sum(e.weight_bytes for e in self.entries.values() if e.host_model is not None),
-                    "admitted_gpu_bytes": sum(e.gpu_charge for e in self.entries.values())}
+                    "host_weight_bytes": sum(e.weight_bytes for e in self.entries.values() if self._host_present(e)),
+                    "admitted_gpu_bytes": sum(e.gpu_charge for e in self.entries.values()),
+                    **({"speculative_gpu_bytes": self.scheduler.allocated_bytes,
+                        "graph_scheduler": dict(self.scheduler.totals)} if self.scheduler else {})}
 
     def unload(self):
         with self.lock:
+            self.closed = True
+            with self.timer_guard:
+                if self.maintenance_timer:
+                    self.maintenance_timer.cancel()
+                    self.maintenance_timer = None
+            if self.scheduler:
+                self.scheduler.discard("unload")
+            self._cancel_host_prefetches(wait=True)
+            if self.host_executor:
+                self.host_executor.shutdown(wait=True, cancel_futures=True)
+                self.host_executor = None
             for entry in self.entries.values():
                 if entry.backend and entry.backend.offload_state.pipeline:
                     entry.backend.offload_state.pipeline.close()
@@ -408,7 +601,8 @@ class ModelRegistry:
             self.monitor.unload()
 
 
-def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers=None):
+def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers=None,
+                       scheduler_options=None, oracle=None):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     specs = []
     for row in data["models"]:
@@ -416,4 +610,4 @@ def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metric
         row["cpu_layers"] = tuple(row.get("cpu_layers", []))
         row.setdefault("source", row["checkpoint"])
         specs.append(ModelSpec(**row))
-    return ModelRegistry(specs, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers)
+    return ModelRegistry(specs, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers, scheduler_options, oracle)

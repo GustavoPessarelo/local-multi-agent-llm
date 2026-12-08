@@ -42,6 +42,22 @@ class LayoutTests(TestCase):
 
 @skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TransferTests(TestCase):
+    def test_reused_host_stages_do_not_accumulate_autograd_history(self):
+        resources = TransferResources(TransferOptions("packed", 1024**2, 4096), "cuda:0")
+        source = torch.nn.Parameter(torch.ones(5000, dtype=torch.bfloat16))
+        try:
+            resources.begin_switch()
+            for _ in range(20):
+                copied = resources.switch_copy(source, "cuda:0")
+                self.assertFalse(copied.requires_grad)
+                self.assertIsNone(copied.grad_fn)
+            resources.finish_switch()
+            self.assertTrue(source.requires_grad)
+            for _, block in resources.pinned_pool.blocks:
+                self.assertFalse(block.requires_grad)
+                self.assertIsNone(block.grad_fn)
+        finally:
+            resources.close()
     def test_failed_host_preparation_returns_pool_leases(self):
         resources = TransferResources(TransferOptions("packed", 1024**2, 4096), "cuda:0")
         config = Qwen2Config(hidden_size=64, intermediate_size=128, num_attention_heads=4,

@@ -228,7 +228,7 @@ class PyTorchBackend:
 
     @torch.inference_mode()
     def generate(self, prompt: list[int], options: GenerationOptions, trace: RequestTrace,
-                 cancelled: Event, emit=None) -> GenerationResult:
+                 cancelled: Event, emit=None, on_token=None) -> GenerationResult:
         started = perf_counter()
         torch.cuda.reset_peak_memory_stats(self.device)
         if self.offload_state:
@@ -250,13 +250,19 @@ class PyTorchBackend:
                         decode_ms += elapsed_ms(step_started, last)
                     token_ids.append(token)
                     if token in self.eos_ids:
+                        if on_token is not None:
+                            on_token(token_ids, elapsed_ms(step_started, last), True)
                         reason = "stop"
                         break
                     if streamer is not None:
                         streamer.put(token)
-                        if streamer.stopped:
-                            reason = "stop"
-                            break
+                    if on_token is not None:
+                        on_token(token_ids, elapsed_ms(step_started, last),
+                                 len(token_ids) == options.max_tokens or cancelled.is_set()
+                                 or (streamer is not None and streamer.stopped))
+                    if streamer is not None and streamer.stopped:
+                        reason = "stop"
+                        break
                 if streamer is not None:
                     if not cancelled.is_set():
                         streamer.end()

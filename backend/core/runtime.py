@@ -146,7 +146,7 @@ def _history(run: ChatRun) -> list[dict]:
 
 def _stream_response(
     run: ChatRun, messages: list[dict], agent_id: str, targets=(), *,
-    expose: bool = True, model: str | None = None, successor_models=None,
+    expose: bool = True, model: str | None = None, successor_models=None, successors=None,
 ) -> str:
     assembled = ""
     pending = ""
@@ -157,7 +157,10 @@ def _stream_response(
 
     for delta in stream_chat(
         model or run.model, messages, should_cancel=cancelled, run_id=run.id, agent_id=agent_id,
-        successors=[{"agent_id": target, "model": (successor_models or {}).get(target, run.model)} for target in targets],
+        successors=(successors if successors is not None else
+                    [{"agent_id": target, "model": (successor_models or {}).get(target, run.model)} for target in targets]),
+        graph_id=str(run.flow_version_id) if run.flow_version_id else None,
+        route_protocol=bool(run.flow_version_id),
         on_metrics=(lambda metrics: _record_inference(run, metrics)) if run.profiling_enabled else None,
     ):
         if not run.first_token_at:
@@ -198,6 +201,31 @@ def _parse_agent_result(text: str, allowed: set[str]) -> tuple[str | None, str]:
         return match.group(1), task
     final = re.sub(r"^\s*FINAL\s*:?\s*", "", text, count=1, flags=re.I)
     return None, final.strip()
+
+
+def reachable_successors(graph, current_id, default_model, depth_limit=4):
+    """Bounded graph metadata only; routing prompts and graph semantics are unchanged."""
+    nodes = {str(node["id"]): node for node in graph.get("nodes", [])}
+    children = {}
+    for edge in graph.get("edges", []):
+        source, target = str(edge.get("source")), str(edge.get("target"))
+        if source in nodes and target in nodes:
+            children.setdefault(source, []).append(target)
+    result, queue, expanded = [], [(current_id, 0)], set()
+    while queue and len(result) < 128:
+        parent, depth = queue.pop(0)
+        if parent in expanded or depth >= depth_limit:
+            continue
+        expanded.add(parent)
+        for target in dict.fromkeys(children.get(parent, [])):
+            hint = {"agent_id": target, "model": nodes[target].get("model") or default_model,
+                    "parent_agent_id": parent, "depth": depth + 1}
+            result.append(hint)
+            if len(json.dumps(result, separators=(",", ":"))) > 7000 or len(result) > 128:
+                result.pop()
+                return result
+            queue.append((target, depth + 1))
+    return result
 
 
 def _execute_flow(run: ChatRun) -> str:
@@ -247,6 +275,7 @@ def _execute_flow(run: ChatRun) -> str:
             run, [{"role": "system", "content": system}, {"role": "user", "content": user}],
             current_id, targets, expose=False, model=node.get("model") or run.model,
             successor_models={target: nodes[target].get("model") or run.model for target in targets},
+            successors=reachable_successors(graph, current_id, run.model),
         )
         target, content = _parse_agent_result(raw, set(targets))
         append_event(

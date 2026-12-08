@@ -312,7 +312,8 @@ class TransferResources:
         self.host_stage_ms = 0.0
         self.switch_start.record(self.copy_stream)
 
-    def copy(self, source, destination):
+    @torch.no_grad()
+    def copy(self, source, destination, stream=None):
         """CPU source stays immutable until copy completion. GPU callers hold a lease."""
         if source.is_pinned():
             destination.copy_(source, non_blocking=True)
@@ -338,7 +339,7 @@ class TransferResources:
             if done is None:
                 done = torch.cuda.Event()
                 self.host_done[index] = done
-            done.record(self.copy_stream)
+            done.record(stream or self.copy_stream)
 
     def switch_copy(self, tensor, target):
         with torch.cuda.stream(self.copy_stream):

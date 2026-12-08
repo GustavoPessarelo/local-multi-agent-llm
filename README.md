@@ -281,7 +281,7 @@ weights, the request's KV/workspace estimate and all staging slots, within the
 per-model and shared GPU caps. Longer requests reduce lookahead before
 execution. The 7B Step 3 placement permits two slots for short replays under its
 5 GiB cap; requesting deeper lookahead does not override that cap. This is
-layer-local prefetching; agent graph scheduling is not enabled.
+layer-local prefetching. Agent graph scheduling is configured separately below.
 
 Run cumulative ablations with the exact Step 3 local registry and a fresh
 output directory while the interactive inference server is stopped:
@@ -316,6 +316,79 @@ traffic without changing device settings:
 ```powershell
 .\.venv-inference\Scripts\python.exe -m experiments.pcie --seconds 15 --output data/inference/pcie-load.jsonl
 ```
+
+### Graph-aware inference scheduling
+
+Enable graph residency and speculative preparation with the existing registry:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m inference.server --registry data/inference/multi-models.json --gpu-budget-mib 8192 --host-budget-mib 32768 --transfer-mode packed --pinned-budget-mib 12288 --prefetch-depth 1 --residency-policy graph-prefetch
+```
+
+`graph` uses predicted next use for GPU and host eviction. `graph-prefetch`
+also prepares local checkpoint weights in a CPU loader thread and transfers
+parts of successor models into spare GPU memory. The existing on-demand,
+LRU, LFU and cost policies remain selectable.
+`capacity` is a control policy: LRU with mandatory eviction of models that
+cannot coexist with the requested placement. Graph policies apply that same
+feasibility rule before ranking optional victims by predicted reuse cost.
+
+Django sends bounded reachable successors, their assigned models, parent
+agents, distances and the flow version through the existing local metadata
+headers. The inference scheduler aggregates probabilities by canonical
+checkpoint/revision/precision, including aliases. Transition counts are learned
+from completed routing decisions and actual successor requests, independently
+for each graph version. Explicit probability hints are revisable priors.
+Cycles and repeated model use are bounded during prediction.
+
+A complete, valid first-line `DELEGATE` target selects the successor early,
+before the current agent finishes its task text. Partial IDs and unreachable
+targets cannot trigger early routing. Stop-filtered output is checked again at
+completion. Internal observation also works for nonstreamed chat requests.
+
+Prefetch uses measured transfer bandwidth, estimated remaining execution time,
+CPU staging cost, successor probability and explicit memory reservations.
+Copies share the bounded pinned host pool, use a separate CUDA stream and carry
+readiness events into model activation. An incompletely copied tensor is filled
+from its submitted offset on demand. Aliased weights transfer once. All weight
+copies disable autograd, including copies through reused host buffers.
+
+Speculation never evicts the active model. It uses spare capacity and releases
+idle staging allocations when needed. GPU speculation is suppressed during
+per-layer offloading and after observed token slowdown. CPU preparation avoids
+network downloads and speculative host-cache eviction. Wrong routes, final
+responses, cancellation, allocation failure and expiry release speculative GPU
+ownership only after the corresponding DMA completes. CPU loading reservations
+remain charged until loading or cancellation finishes.
+
+| Setting | Default |
+|---|---:|
+| `--graph-prefetch-budget-mib` | 1024; zero permits CPU preparation only |
+| `--graph-prefetch-chunk-mib` | 64 |
+| `--graph-min-probability` | 0.6 |
+| `--graph-max-copy-ms` | 12 |
+| `--graph-prefetch-ttl` | 30 seconds |
+
+The existing request/profile metrics include predictions, early-route token,
+demand versus speculative H2D bytes, prefetch credits, useful/wasted bytes,
+event-measured exposed prefetch wait, CPU staging time, cleanup wait and skipped
+opportunities. `/health` includes current speculative reservations and cumulative
+scheduler counters. The memory manager exposes a reservation hook for future
+joint scheduling; KV caches remain request-local.
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.graph_scheduling --registry data/inference/multi-models.json --output data/inference/graph-run --reference data/inference/cuda-step4/validated/logit-reference --repeats 2 --workflows
+```
+
+This compares deterministic chains, branching, repeated models and incorrect
+predictions under the same BF16 configuration, 8 GiB GPU and 32 GiB host budget.
+Branch development labels are separate from evaluation requests. CPU caches
+are warmed and GPU residency starts empty for controlled replays. Workflows
+use the same Django tasks and model assignments for every online policy.
+`--resume` preserves completed measurements. The offline oracle solves the
+small controlled trace's variable-size residency problem exactly. Its minimum
+required H2D volume is a reference lower bound on transfer cost, rather than a
+prediction of achievable latency. It is available only in the experiment runner.
 
 ### LM Studio ou Bionic
 

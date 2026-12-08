@@ -45,6 +45,8 @@ class RequestTrace:
     run_id: str | None = None
     agent_id: str | None = None
     successors: tuple[dict, ...] = ()
+    graph_id: str | None = None
+    route_protocol: bool = False
 
 
 @dataclass

@@ -28,6 +28,7 @@ class Backend:
         return list(range(len(messages[0]["content"].split())))
 
     def generate(self, prompt, options, trace, cancelled, emit):
+        self.last_trace = trace
         if trace.run_id == "disconnect":
             self.started.set()
             if cancelled.wait(2):
@@ -42,6 +43,22 @@ class Backend:
 class ServerTest(TestCase):
     url = "/v1/chat/completions"
     payload = {"model": "fixture", "messages": [{"role": "user", "content": "hello"}]}
+
+    def test_graph_metadata_validation_and_trace_forwarding(self):
+        backend = Backend()
+        with TestClient(create_app(backend)) as client:
+            hints = [{"agent_id": "worker", "model": "fixture", "probability": .8,
+                      "parent_agent_id": "router", "depth": 1}]
+            response = client.post(self.url, json=self.payload, headers={
+                "x-local-successors": json.dumps(hints), "x-local-graph-id": "version-3",
+                "x-local-agent-id": "router", "x-local-agent-protocol": "delegate-v1"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(backend.last_trace.successors, tuple(hints))
+            self.assertEqual(backend.last_trace.graph_id, "version-3")
+            self.assertTrue(backend.last_trace.route_protocol)
+            hints[0]["probability"] = float("nan")
+            self.assertEqual(client.post(self.url, json=self.payload,
+                                         headers={"x-local-successors": json.dumps(hints)}).status_code, 400)
 
     def test_usage_and_finish_reason_in_both_modes(self):
         with TestClient(create_app(Backend())) as client:

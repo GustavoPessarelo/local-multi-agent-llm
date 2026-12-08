@@ -76,7 +76,10 @@ class ApiWorkflowTests(TestCase):
         self.assertEqual([call.args[0] for call in stream.call_args_list],
                          ["router-small", "specialist-large", "default"])
         self.assertEqual(stream.call_args_list[0].kwargs["successors"],
-                         [{"agent_id": "specialist", "model": "specialist-large"}])
+                         [{"agent_id": "specialist", "model": "specialist-large", "parent_agent_id": "router", "depth": 1},
+                          {"agent_id": "reviewer", "model": "default", "parent_agent_id": "specialist", "depth": 2}])
+        self.assertEqual(stream.call_args_list[0].kwargs["graph_id"], str(version.id))
+        self.assertTrue(stream.call_args_list[0].kwargs["route_protocol"])
         run.refresh_from_db()
         self.assertEqual(run.output, "323")
         saved = self.client.post(f"/api/flows/{flow.id}/versions", json.dumps({"graph": graph}),

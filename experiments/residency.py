@@ -54,9 +54,15 @@ def workflows(args, variant):
         backend = baseline_backend(base)
     else:
         backend = registry_from_file(args.registry, args.gpu_budget_mib * 1024**2, args.host_budget_mib * 1024**2,
-                                     "lru", metrics, transfer_options(args))
+                                     args.residency_policy, metrics, transfer_options(args))
     server, thread = start(backend, args.port)
     try:
+        if args.warm_all_models:
+            with httpx.Client(base_url=f"http://127.0.0.1:{args.port}", timeout=300) as client:
+                for model in backend.model_ids():
+                    client.post("/v1/chat/completions", json={"model": model, "messages": [
+                        {"role": "user", "content": "Count from 1 to 100, separated by commas."}],
+                        "temperature": 0, "max_tokens": 8}).raise_for_status()
         command = [args.django_python, "-m", "experiments.workflows", "--model", ids[1],
                    "--base-url", f"http://127.0.0.1:{args.port}/v1", "--limit", str(args.workflow_tasks),
                    "--metrics", str(args.output / f"{variant}-workflows.jsonl")]
@@ -177,6 +183,8 @@ def main():
     parser.add_argument("--gpu-budget-mib", type=int, default=8192)
     parser.add_argument("--host-budget-mib", type=int, default=32768)
     parser.add_argument("--workflow-tasks", type=int, default=12)
+    parser.add_argument("--residency-policy", choices=(*POLICIES, "capacity", "graph", "graph-prefetch"), default="lru")
+    parser.add_argument("--warm-all-models", action="store_true")
     parser.add_argument("--port", type=int, default=1236)
     parser.add_argument("--transfer-mode", choices=("sync", "pinned", "async", "double", "packed", "adaptive"), default="sync")
     parser.add_argument("--pinned-budget-mib", type=int, default=12288)

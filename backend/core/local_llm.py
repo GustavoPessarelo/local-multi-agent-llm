@@ -27,7 +27,7 @@ def list_models() -> dict:
     return response.json()
 
 
-def _inference_headers(run_id, agent_id, successors, on_metrics):
+def _inference_headers(run_id, agent_id, successors, on_metrics, graph_id=None, route_protocol=False):
     headers = {}
     if run_id is not None:
         headers["X-Local-Run-Id"] = str(run_id)
@@ -35,6 +35,10 @@ def _inference_headers(run_id, agent_id, successors, on_metrics):
         headers["X-Local-Agent-Id"] = agent_id
     if successors:
         headers["X-Local-Successors"] = json.dumps(successors, separators=(",", ":"))
+    if graph_id is not None:
+        headers["X-Local-Graph-Id"] = str(graph_id)
+    if route_protocol:
+        headers["X-Local-Agent-Protocol"] = "delegate-v1"
     if on_metrics is not None:
         headers["X-Local-Inference-Metrics"] = "1"
     return headers
@@ -48,9 +52,9 @@ def _chat_payload(model, messages, stream):
 
 
 def stream_chat(model: str, messages: list[dict], should_cancel=None, *,
-                run_id=None, agent_id=None, successors=(), on_metrics=None):
+                run_id=None, agent_id=None, successors=(), on_metrics=None, graph_id=None, route_protocol=False):
     payload = _chat_payload(model, messages, stream=True)
-    headers = _inference_headers(run_id, agent_id, successors, on_metrics)
+    headers = _inference_headers(run_id, agent_id, successors, on_metrics, graph_id, route_protocol)
     if should_cancel and should_cancel():
         return
     next_cancel_check = monotonic() + 0.1

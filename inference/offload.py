@@ -182,7 +182,7 @@ def checkpoint_directory(source, revision):
     return directory
 
 
-def checkpoint_tensors(directory, parameter_targets=None, materialize=False):
+def checkpoint_tensors(directory, parameter_targets=None, materialize=False, cancelled=None):
     index = directory / "model.safetensors.index.json"
     shards = (sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
               if index.is_file() else ["model.safetensors"])
@@ -208,7 +208,10 @@ def checkpoint_tensors(directory, parameter_targets=None, materialize=False):
                     reader.seek(8 + header_size + begin)
                     data = memoryview(target.reshape(-1).view(torch.uint8).numpy()).cast("B")
                     while data:
-                        count = reader.readinto(data)
+                        if cancelled is not None and cancelled.is_set():
+                            from concurrent.futures import CancelledError
+                            raise CancelledError()
+                        count = reader.readinto(data[:64 * 1024**2])
                         if not count:
                             raise ValueError(f"Incomplete checkpoint tensor {name}")
                         data = data[count:]
@@ -220,12 +223,16 @@ def checkpoint_tensors(directory, parameter_targets=None, materialize=False):
                 yield name, tensor
 
 
-def load_cpu_model(source, revision, config, parameter_targets=None):
+def load_cpu_model(source, revision, config, parameter_targets=None, model=None, cancelled=None):
     directory = checkpoint_directory(source, revision)
-    with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
+    if model is None:
+        with init_empty_weights(include_buffers=False):
+            model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
     model.tie_weights()
-    for name, tensor in checkpoint_tensors(directory, parameter_targets, materialize=True):
+    for name, tensor in checkpoint_tensors(directory, parameter_targets, materialize=True, cancelled=cancelled):
+        if cancelled is not None and cancelled.is_set():
+            from concurrent.futures import CancelledError
+            raise CancelledError()
         target = (parameter_targets or {}).get(name)
         if target is not None and tensor is not target:
             target.copy_(tensor)
@@ -236,10 +243,11 @@ def load_cpu_model(source, revision, config, parameter_targets=None):
     if any(p.is_meta for p in model.parameters()):
         raise ValueError("Incomplete checkpoint: some weights were not loaded.")
     model.generation_config = GenerationConfig.from_pretrained(directory)
-    return model.eval()
+    return model.requires_grad_(False).eval()
 
 
-def load_offloaded(source, revision, gpu, context, options, host_model=None, resources=None, host_layers=None):
+def load_offloaded(source, revision, gpu, context, options, host_model=None, resources=None, host_layers=None,
+                   prefetched=None):
     directory = Path(source)
     config = host_model.config if host_model is not None else AutoConfig.from_pretrained(
         source, revision=revision, trust_remote_code=False)
@@ -267,10 +275,24 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None, res
             if identity not in copied:
                 if target != "cpu":
                     started = perf_counter()
-                    copied[identity] = (resources.switch_copy(tensor, target)
-                                        if resources and resources.options.pinned else tensor.to(target))
+                    cached = (prefetched or {}).get(tensor.data_ptr())
+                    if cached is not None:
+                        with torch.cuda.stream(resources.copy_stream):
+                            cached.wait_start = torch.cuda.Event(enable_timing=True)
+                            cached.wait_end = torch.cuda.Event(enable_timing=True)
+                            cached.wait_start.record()
+                            resources.copy_stream.wait_event(cached.ready)
+                            cached.wait_end.record()
+                            output = cached.tensor
+                            remaining = tensor.reshape(-1)[cached.elements:]
+                            resources.copy(remaining, output.reshape(-1)[cached.elements:])
+                            resources.switch_bytes += remaining.nbytes
+                        copied[identity] = output
+                    else:
+                        copied[identity] = (resources.switch_copy(tensor, target)
+                                            if resources and resources.options.pinned else tensor.to(target))
                     state.copies.placement_h2d_ms += (perf_counter() - started) * 1000
-                    state.copies.placement_h2d_bytes += tensor.nbytes
+                    state.copies.placement_h2d_bytes += tensor.nbytes - (cached.elements * 2 if cached else 0)
                 else:
                     copied[identity] = tensor
             set_module_tensor_to_device(model, name, target, value=copied[identity])
@@ -307,4 +329,4 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None, res
             model.model.layers[index] = PlacedLayer(block, placement, device, output_device, staging, state)
         if state.pipeline is not None:
             state.pipeline.install(model)
-    return model.eval(), state
+    return model.requires_grad_(False).eval(), state

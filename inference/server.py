@@ -21,6 +21,7 @@ from .backend import (
     BASELINE_MODEL, BASELINE_REVISION, LARGE_MODEL, LARGE_REVISION,
     CapacityError, GenerationOptions, InferenceBackend, ModelKey, RequestTrace,
 )
+from .scheduling import SchedulerOptions, validate_successors
 
 
 logger = logging.getLogger("local_inference")
@@ -204,8 +205,7 @@ def create_app(backend: InferenceBackend) -> FastAPI:
         completion_id = f"chatcmpl-{uuid4().hex}"
         try:
             successors = json.loads(request.headers.get("x-local-successors", "[]"))
-            if not isinstance(successors, list) or any(not isinstance(hint, dict) for hint in successors):
-                raise ValueError("Successor hints must be an array of objects.")
+            validate_successors(successors)
             stops = (body.stop,) if isinstance(body.stop, str) else tuple(body.stop or ())
             if len(stops) > 4 or any(not stop or len(stop) > 256 for stop in stops):
                 raise ValueError("Provide up to four nonempty stop strings of at most 256 characters.")
@@ -217,7 +217,9 @@ def create_app(backend: InferenceBackend) -> FastAPI:
         except ValueError as exc:
             return error(str(exc), "invalid_request_error", 400)
         trace = RequestTrace(completion_id, request.state.received_at, request.headers.get("x-local-run-id"),
-                             request.headers.get("x-local-agent-id"), tuple(successors))
+                             request.headers.get("x-local-agent-id"), tuple(successors),
+                             request.headers.get("x-local-graph-id"),
+                             request.headers.get("x-local-agent-protocol") == "delegate-v1")
         options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
@@ -323,11 +325,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     baseline_args(parser)
     parser.add_argument("--registry", type=Path, help="JSON model registry configuration")
-    parser.add_argument("--residency-policy", choices=("on-demand", "lru", "lfu", "cost"), default="lru")
+    parser.add_argument("--residency-policy", choices=("on-demand", "lru", "lfu", "cost", "capacity", "graph", "graph-prefetch"), default="lru")
+    parser.add_argument("--graph-prefetch-budget-mib", type=int, default=1024)
+    parser.add_argument("--graph-prefetch-chunk-mib", type=int, default=64)
+    parser.add_argument("--graph-min-probability", type=float, default=.6)
+    parser.add_argument("--graph-max-copy-ms", type=float, default=12)
+    parser.add_argument("--graph-prefetch-ttl", type=float, default=30)
     parser.add_argument("--port", type=int, default=1235)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     transfers = transfer_options(args)
+    scheduler_options = SchedulerOptions(args.graph_prefetch_budget_mib * 1024**2,
+                                         args.graph_prefetch_chunk_mib * 1024**2,
+                                         args.graph_min_probability, args.graph_max_copy_ms,
+                                         prefetch_ttl_seconds=args.graph_prefetch_ttl)
     if transfers is not None and args.accelerate_reference:
         parser.error("The Accelerate reference requires the original synchronous transfer path.")
     if args.registry:
@@ -335,7 +346,7 @@ def main():
         backend = registry_from_file(
             args.registry, (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
-            args.residency_policy, args.metrics, transfers,
+            args.residency_policy, args.metrics, transfers, scheduler_options,
         )
     elif transfers is not None:
         from .registry import ModelRegistry, ModelSpec
@@ -346,7 +357,7 @@ def main():
         backend = ModelRegistry(
             [spec], (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
-            args.residency_policy, args.metrics, transfers,
+            args.residency_policy, args.metrics, transfers, scheduler_options,
         )
     else:
         backend = baseline_backend(args)
