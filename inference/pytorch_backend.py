@@ -140,6 +140,8 @@ class PyTorchBackend:
         torch.cuda.reset_peak_memory_stats(self.device)
 
     def unload(self):
+        if self.offload_state and self.offload_state.pipeline:
+            self.offload_state.pipeline.close()
         self.model = self.tokenizer = self.offload_state = None
         torch.cuda.empty_cache()
         if self.nvml_initialized:
@@ -167,9 +169,13 @@ class PyTorchBackend:
         return total - free
 
     def _allocator_stats(self):
+        stats = torch.cuda.memory_stats(self.device)
         return {
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
             "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
+            "cuda_allocation_count": stats.get("allocation.all.allocated", 0),
+            "cuda_segment_allocation_count": stats.get("segment.all.allocated", 0),
+            "cuda_allocation_retries": stats.get("num_alloc_retries", 0),
         }
 
     def memory_stats(self):
@@ -202,6 +208,9 @@ class PyTorchBackend:
         if options.seed is not None and options.temperature:
             generator = torch.Generator(device=self.device).manual_seed(options.seed)
         cache = DynamicCache(config=self.model.config)
+        pipeline = self.offload_state.pipeline if self.offload_state else None
+        if pipeline is not None:
+            pipeline.reset()
         inputs = torch.tensor([prompt], dtype=torch.long, device=self.device)
         for _ in range(options.max_tokens):
             if cancelled.is_set():
@@ -212,6 +221,8 @@ class PyTorchBackend:
             logits = output.logits[:, -1, :]
             inputs = self._select_token(logits, options, generator)
             token = inputs.item()
+            if pipeline is not None:
+                pipeline.collect()
             ended = perf_counter()
             yield token, logits, started, ended
 
@@ -268,6 +279,8 @@ class PyTorchBackend:
             metrics = {
                 **(asdict(self.offload_state.copies) if self.offload_state and not self.offload_state.reference else {}),
                 **({"placement": self.offload_state.describe()} if self.offload_state else {}),
+                **({"transfers": self.offload_state.pipeline.metrics()}
+                   if self.offload_state and self.offload_state.pipeline else {}),
                 "request_id": trace.request_id, "run_id": trace.run_id, "agent_id": trace.agent_id,
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,
                 "temperature": options.temperature, "top_p": options.top_p, "seed": options.seed,

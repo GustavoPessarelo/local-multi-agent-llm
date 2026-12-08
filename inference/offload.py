@@ -22,6 +22,7 @@ class OffloadOptions:
     cpu_layers: tuple[int, ...] = ()
     host_budget_bytes: int | None = None
     accelerate_reference: bool = False
+    transfers: object = None
 
 
 @dataclass(frozen=True)
@@ -55,9 +56,12 @@ class OffloadState:
     host_required_bytes: int
     gpu_required_bytes: int
     copies: CopyStats = field(default_factory=CopyStats)
+    pipeline: object = field(default=None, repr=False)
+    base_gpu_required_bytes: int = 0
 
     def describe(self):
-        return {"implementation": "accelerate" if self.reference else "synchronous",
+        return {"implementation": ("accelerate" if self.reference else
+                                   self.pipeline.options.mode if self.pipeline else "synchronous"),
                 "layers": [asdict(layer) for layer in self.layers],
                 "gpu_weight_bytes": self.resident_gpu_bytes, "host_weight_bytes": self.resident_host_bytes,
                 "staging_weight_bytes": self.staging_bytes,
@@ -107,8 +111,15 @@ def plan(model, config, options, gpu, context, host_available_bytes=None):
             raise CapacityError("Host budget cannot hold the admitted CPU weights, KV and workspace reserve.")
         placement = [LayerPlacement(i, "cpu" if i in offloaded else gpu.device_id,
                                     "cpu" if i in cpu else gpu.device_id, size) for i, size in enumerate(sizes)]
-        return OffloadState(host, placement, resident, host_weights, staging, options.accelerate_reference,
-                            host_required, gpu_required)
+        state = OffloadState(host, placement, resident, host_weights, staging, options.accelerate_reference,
+                             host_required, gpu_required)
+        state.base_gpu_required_bytes = gpu_required
+        if options.transfers is not None:
+            from .transfers import staging_configuration
+            size, slots, _ = staging_configuration(model, state, gpu, options.transfers)
+            state.gpu_required_bytes = max(gpu_required, resident + size * slots + 256 * 1024**2)
+            state.staging_bytes = size * slots
+        return state
     raise CapacityError("GPU budget cannot hold embeddings, output head, staging layer, KV and workspace reserve.")
 
 
@@ -128,7 +139,8 @@ class PlacedLayer(torch.nn.Module):
             return tuple(self.move(item, device) for item in value)
         if not isinstance(value, torch.Tensor) or value.device == device:
             return value
-        torch.cuda.synchronize(self.gpu)
+        if self.state.pipeline is None:
+            torch.cuda.synchronize(self.gpu)
         started = perf_counter()
         result = value.to(device)
         ms = (perf_counter() - started) * 1000
@@ -148,6 +160,8 @@ class PlacedLayer(torch.nn.Module):
             kwargs = {key: self.move(value, cpu) for key, value in kwargs.items()}
             hidden = self.block(self.move(hidden_states, cpu), **kwargs)
             return self.move(hidden, self.output_device)
+        if self.state.pipeline is not None:
+            return self.state.pipeline.execute(self.placement.index, self.block, hidden_states, kwargs)
         # The slot is shared by all streamed layers. Finish its previous use
         # before timing the blocking copies and rebinding this layer's weights.
         torch.cuda.synchronize(self.gpu)
@@ -168,28 +182,56 @@ def checkpoint_directory(source, revision):
     return directory
 
 
-def checkpoint_tensors(directory):
+def checkpoint_tensors(directory, parameter_targets=None, materialize=False):
     index = directory / "model.safetensors.index.json"
     shards = (sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
               if index.is_file() else ["model.safetensors"])
     for filename in shards:
         if Path(filename).name != filename:
             raise ValueError("Expected checkpoint shards in the checkpoint directory.")
-        with safe_open(directory / filename, framework="pt", device="cpu") as archive:
+        with safe_open(directory / filename, framework="pt", device="cpu") as archive, (directory / filename).open("rb") as reader:
+            header_size = int.from_bytes(reader.read(8), "little")
+            header = json.loads(reader.read(header_size))
             for name in archive.keys():
-                tensor = archive.get_tensor(name)
+                target = (parameter_targets or {}).get(name)
+                if materialize and target is None:
+                    if header[name]["dtype"] != "BF16":
+                        raise ValueError(f"Expected BF16 weight {name}")
+                    target = torch.empty(header[name]["shape"], dtype=torch.bfloat16)
+                if target is not None and target.is_contiguous():
+                    # Buffered reads avoid serial page faults when copying a
+                    # cold memory-mapped shard into a large locked host pool.
+                    metadata = header[name]
+                    begin, end = metadata["data_offsets"]
+                    if metadata["dtype"] != "BF16" or tuple(metadata["shape"]) != tuple(target.shape) or end - begin != target.nbytes:
+                        raise ValueError(f"Checkpoint target mismatch for {name}")
+                    reader.seek(8 + header_size + begin)
+                    data = memoryview(target.reshape(-1).view(torch.uint8).numpy()).cast("B")
+                    while data:
+                        count = reader.readinto(data)
+                        if not count:
+                            raise ValueError(f"Incomplete checkpoint tensor {name}")
+                        data = data[count:]
+                    tensor = target
+                else:
+                    tensor = archive.get_tensor(name)
                 if tensor.dtype != torch.bfloat16:
                     raise ValueError(f"Expected BF16 weight {name}")
                 yield name, tensor
 
 
-def load_cpu_model(source, revision, config):
+def load_cpu_model(source, revision, config, parameter_targets=None):
     directory = checkpoint_directory(source, revision)
     with init_empty_weights(include_buffers=False):
         model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
     model.tie_weights()
-    for name, tensor in checkpoint_tensors(directory):
-        set_module_tensor_to_device(model, name, "cpu", value=tensor.clone())
+    for name, tensor in checkpoint_tensors(directory, parameter_targets, materialize=True):
+        target = (parameter_targets or {}).get(name)
+        if target is not None and tensor is not target:
+            target.copy_(tensor)
+        elif target is None:
+            target = tensor
+        set_module_tensor_to_device(model, name, "cpu", value=target)
     model.tie_weights()
     if any(p.is_meta for p in model.parameters()):
         raise ValueError("Incomplete checkpoint: some weights were not loaded.")
@@ -197,7 +239,7 @@ def load_cpu_model(source, revision, config):
     return model.eval()
 
 
-def load_offloaded(source, revision, gpu, context, options, host_model=None):
+def load_offloaded(source, revision, gpu, context, options, host_model=None, resources=None, host_layers=None):
     directory = Path(source)
     config = host_model.config if host_model is not None else AutoConfig.from_pretrained(
         source, revision=revision, trust_remote_code=False)
@@ -225,7 +267,8 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None):
             if identity not in copied:
                 if target != "cpu":
                     started = perf_counter()
-                    copied[identity] = tensor.to(target)
+                    copied[identity] = (resources.switch_copy(tensor, target)
+                                        if resources and resources.options.pinned else tensor.to(target))
                     state.copies.placement_h2d_ms += (perf_counter() - started) * 1000
                     state.copies.placement_h2d_bytes += tensor.nbytes
                 else:
@@ -249,14 +292,19 @@ def load_offloaded(source, revision, gpu, context, options, host_model=None):
         model = dispatch_model(model, device_map, main_device=gpu.device_id, skip_keys=["past_key_values"])
     else:
         staging = {}
+        if resources is not None and any(p.weight_device == "cpu" and p.execution_device != "cpu" for p in state.layers):
+            from .transfers import LayerPipeline
+            state.pipeline = LayerPipeline(model, state, resources, host_layers, gpu)
         for placement in state.layers:
             if placement.weight_device != "cpu":
                 continue
             index = placement.index
             block = model.model.layers[index]
-            if placement.execution_device != "cpu" and not staging:
+            if placement.execution_device != "cpu" and not staging and state.pipeline is None:
                 staging = {k: torch.empty_like(p, device=device) for k, p in block.named_parameters()}
             next_cpu = index + 1 < len(state.layers) and state.layers[index + 1].execution_device == "cpu"
             output_device = torch.device("cpu") if next_cpu else device
             model.model.layers[index] = PlacedLayer(block, placement, device, output_device, staging, state)
+        if state.pipeline is not None:
+            state.pipeline.install(model)
     return model.eval(), state

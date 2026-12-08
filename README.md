@@ -238,6 +238,85 @@ A third workflow configuration uses the 0.5B router, 3B code/writing agents
 and 7B math/data agents.
 Use `--workflow-tasks 33` for all available workflow fixtures.
 
+### CUDA transfer optimization
+
+The optimized path uses the same BF16 checkpoints, CPU execution placements,
+model IDs and residency policies. Enable it in the inference process:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m inference.server --registry data/inference/multi-models.json --gpu-budget-mib 8192 --host-budget-mib 32768 --residency-policy lru --transfer-mode packed --pinned-budget-mib 12288 --prefetch-depth 1
+```
+
+The browser remains at `http://localhost:4200`; Django uses the existing
+`http://127.0.0.1:1235/v1` endpoint. No frontend configuration change is needed.
+
+| Setting | Behavior |
+|---|---|
+| `--transfer-mode sync` | Original pageable, blocking offload. This remains the default. |
+| `pinned` | Reusable pinned weights with blocking layer copies. Model activation batches copies and waits for readiness. |
+| `async` | Nonblocking copies on a dedicated transfer stream, with one staging slot. |
+| `double` | Event dependencies and alternating slots for layer lookahead. |
+| `packed` | Double buffering plus contiguous layer packing and reusable GPU staging allocations across evictions. |
+| `adaptive` | Packed transfers with lookahead bounded by measured copy/compute latency and request memory capacity. |
+| `--pinned-budget-mib` | Fixed host pool size, including two reusable transfer chunks. Default: 12288. |
+| `--transfer-chunk-mib` | Each fallback host staging chunk. Default: 64. |
+| `--prefetch-depth` | Maximum number of layers ahead. Default: 1; zero uses one slot. |
+| `--pin-scope offload` | Prefer pinning CPU weights executed on the GPU. Default. |
+| `--pin-scope model` | Pin a whole CPU master model when the pool can hold it, otherwise use offload scope. This also accelerates model switching. |
+| `--measure-transfers` | Include per-step event timings. Also instruments the synchronous control. |
+
+The pool uses power-of-two backing blocks so PyTorch's host allocator does not
+round a 12 GiB allocation up to 16 GiB. It is allocated at service startup.
+Checkpoint loading fills its weight
+views directly. Requests do not allocate or pin host storage. Pageable
+fallbacks use the two fixed host chunks. Packed staging retains tensor shapes,
+strides, storage offsets and tied parameter identities. CPU weights remain
+immutable until their model lease ends. Copy-ready and compute-done events
+protect staging slots; model readiness and exceptional cleanup wait only for
+the relevant events/streams. Optimized layer execution uses no device-wide
+synchronization. Token selection retains its existing required completion wait.
+
+Placement keeps the original weight map. Buffer admission includes resident
+weights, the request's KV/workspace estimate and all staging slots, within the
+per-model and shared GPU caps. Longer requests reduce lookahead before
+execution. The 7B Step 3 placement permits two slots for short replays under its
+5 GiB cap; requesting deeper lookahead does not override that cap. This is
+layer-local prefetching; agent graph scheduling is not enabled.
+
+Run cumulative ablations with the exact Step 3 local registry and a fresh
+output directory while the interactive inference server is stopped:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.cuda_transfers --registry data/inference/multi-models.json --output data/inference/cuda-step4 --workflows --profile
+```
+
+The runner executes all four policies on the same 12-access sequence, compares
+logits and greedy tokens against synchronous offload, runs the same Django
+workflow tasks and exports PyTorch Profiler CUDA timelines. Stages are sync,
+pinned, async, double, packed, adaptive and fixed deeper lookahead. Use
+`--repeats 3` for repeated warm measurements, or select `--stage` and `--policy`.
+`--resume` keeps completed experiments in the selected output directory.
+`--logit-reference` reuses an existing reference directory. Whole-model pinning
+can be compared with `--pin-scope model --pinned-budget-mib 24576` while keeping
+the shared host budget at 32768 MiB.
+
+JSONL distinguishes model-switch bytes/time from per-layer copies. CUDA Events
+measure copy spans, compute-stream waits and layer compute spans after the
+existing token completion, without extra measurement synchronization. A compute
+span includes host launch gaps; actual copy/kernel overlap and H2D intervals
+without kernels come from the separate profiler timeline. Metrics also include
+prefill, TTFT, TPOT, throughput, allocated/reserved VRAM, sampled RAM, pool
+usage, allocation overhead and workflow task success. Timed replays exclude
+profiling, cold disk loading and reference capture. Check PCIe link generation
+and width when interpreting bandwidth on the local hardware.
+
+Check the negotiated PCIe link during sustained pageable and pinned H2D
+traffic without changing device settings:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m experiments.pcie --seconds 15 --output data/inference/pcie-load.jsonl
+```
+
 ### LM Studio ou Bionic
 
 Baixe o instalador na [página oficial do LM Studio](https://lmstudio.ai/download).

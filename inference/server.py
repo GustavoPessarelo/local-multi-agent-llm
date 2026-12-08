@@ -273,6 +273,20 @@ def baseline_args(parser):
     parser.add_argument("--context-limit", type=int, default=4096)
     parser.add_argument("--gpu-budget-mib", type=int, default=None)
     parser.add_argument("--metrics", type=Path, default=Path("data/inference/metrics.jsonl"))
+    parser.add_argument("--transfer-mode", choices=("sync", "pinned", "async", "double", "packed", "adaptive"), default="sync")
+    parser.add_argument("--pinned-budget-mib", type=int, default=12288)
+    parser.add_argument("--transfer-chunk-mib", type=int, default=64)
+    parser.add_argument("--prefetch-depth", type=int, default=1)
+    parser.add_argument("--measure-transfers", action="store_true")
+    parser.add_argument("--pin-scope", choices=("offload", "model"), default="offload")
+
+
+def transfer_options(args):
+    if args.transfer_mode == "sync" and not args.measure_transfers:
+        return None
+    from .transfers import TransferOptions
+    return TransferOptions(args.transfer_mode, args.pinned_budget_mib * 1024**2,
+                           args.transfer_chunk_mib * 1024**2, args.prefetch_depth, args.measure_transfers, args.pin_scope)
 
 
 def baseline_backend(args):
@@ -313,12 +327,26 @@ def main():
     parser.add_argument("--port", type=int, default=1235)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    transfers = transfer_options(args)
+    if transfers is not None and args.accelerate_reference:
+        parser.error("The Accelerate reference requires the original synchronous transfer path.")
     if args.registry:
         from .registry import registry_from_file
         backend = registry_from_file(
             args.registry, (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
-            args.residency_policy, args.metrics,
+            args.residency_policy, args.metrics, transfers,
+        )
+    elif transfers is not None:
+        from .registry import ModelRegistry, ModelSpec
+        base = baseline_backend(args)
+        spec = ModelSpec(base.model_id, base.key.checkpoint, base.key.revision, base.source,
+                         context_limit=base.context_limit, default_max_tokens=base.default_max_tokens,
+                         offload_ratio=args.offload_ratio or 0, cpu_layers=tuple(args.cpu_layers))
+        backend = ModelRegistry(
+            [spec], (8192 if args.gpu_budget_mib is None else args.gpu_budget_mib) * 1024**2,
+            (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
+            args.residency_policy, args.metrics, transfers,
         )
     else:
         backend = baseline_backend(args)
