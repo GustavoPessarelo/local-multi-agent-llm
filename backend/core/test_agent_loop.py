@@ -1,0 +1,207 @@
+import json
+from copy import deepcopy
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.test import TestCase, override_settings
+
+from .agent_loop import AgentSession, execute_agents
+from .models import ChatRun, Flow, FlowRun, FlowVersion, Message, Project, ToolDefinition, ToolInvocation
+from .orchestration import execute_flow, validate_graph
+from .runtime import execute_chat_run
+
+
+def final(text):
+    return {"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}
+
+
+def call(target, task="Investigate", name="call_agent", arguments=None):
+    return {"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "call_" + uuid4().hex,
+        "type": "function", "function": {"name": name, "arguments": json.dumps(arguments if arguments is not None else
+            {"agent_id": target, "task": task})}}]}, "finish_reason": "tool_calls"}
+
+
+class RecursiveAgentsTests(TestCase):
+    def setUp(self):
+        self.project = Project.objects.create(name="Recursive fixture")
+        self.conversation = self.project.conversations.create()
+        self.message = Message.objects.create(conversation=self.conversation, role="user", content="Original objective")
+        graph = {"rootId": "root", "nodes": [{"id": "root", "name": "Root", "model": "root-model"},
+            {"id": "b", "name": "B", "model": "b-model"}, {"id": "c", "name": "C"}],
+            "edges": [{"source": "root", "target": "b"}, {"source": "root", "target": "c"}, {"source": "b", "target": "c"}]}
+        self.graph = validate_graph(graph)
+        flow = Flow.objects.create(project=self.project, name="Recursive", active_version=1)
+        self.version = FlowVersion.objects.create(flow=flow, version=1, graph=self.graph)
+        self.run = ChatRun.objects.create(conversation=self.conversation, flow_version=self.version,
+            user_message=self.message, model="default")
+        self.memory = patch("core.agent_loop.memory_context", return_value="")
+        self.memory.start()
+        self.addCleanup(self.memory.stop)
+        self.count = patch("core.local_llm.count_chat_tokens", return_value={"prompt_tokens": 100, "context_limit": 4096})
+        self.count.start()
+        self.addCleanup(self.count.stop)
+
+    def infer(self, outputs, runner=None):
+        outputs = iter(outputs)
+        self.requests = []
+        active = False
+
+        def stream(model, messages, **kwargs):
+            nonlocal active
+            self.assertFalse(active, "Child inference began while parent HTTP generator was active")
+            active = True
+            self.requests.append((model, deepcopy(messages), kwargs))
+            try:
+                yield next(outputs)
+            finally:
+                active = False
+        with patch("core.local_llm.stream_structured_chat", side_effect=stream):
+            (runner or (lambda: execute_chat_run(self.run.id)))()
+        self.run.refresh_from_db()
+
+    def test_recursive_repeated_and_sequential_calls_resume_caller_and_only_root_finalizes(self):
+        self.infer([call("b"), call("c"), final("C first"), final("B first"),
+                    call("b", "Revise using previous findings"), final("B revised"),
+                    call("c", "Check revised answer"), final("C second"), final("Root synthesis")])
+        self.assertEqual(self.run.status, "completed")
+        self.assertEqual(self.run.output, "Root synthesis")
+        self.assertEqual(self.conversation.messages.filter(role="assistant").count(), 1)
+        frames = list(self.run.agent_state["frames"].values())
+        self.assertEqual(len(frames), 5)
+        self.assertEqual(sum(f["agent_id"] == "b" for f in frames), 2)
+        self.assertTrue(any(f["depth"] == 2 for f in frames))
+        root = self.run.agent_state["frames"][self.run.agent_state["root"]]
+        self.assertEqual(len(root["results"]), 3)
+        self.assertEqual(root["results"][0]["result"]["answer"], "B first")
+        self.assertIn("B first", json.dumps(self.requests[5][1]))
+        self.assertEqual([r[0] for r in self.requests], ["root-model", "b-model", "default", "b-model",
+                         "root-model", "b-model", "root-model", "default", "root-model"])
+        child_hints = self.requests[1][2]["successors"]
+        self.assertTrue(any(h["relation"] == "return" and h["model"] == "root-model" for h in child_hints))
+        self.assertTrue(all(r[2]["invocation_id"] for r in self.requests))
+        self.assertNotEqual(self.requests[0][2]["session_id"], self.requests[1][2]["session_id"])
+
+    def test_invalid_target_becomes_tool_error_and_parent_can_recover(self):
+        self.infer([call("forbidden"), final("Root recovered")])
+        self.assertEqual(len(self.run.agent_state["frames"]), 1)
+        root = self.run.agent_state["frames"][self.run.agent_state["root"]]
+        self.assertEqual(root["results"][0]["result"]["status"], "failed")
+        self.assertEqual(self.run.output, "Root recovered")
+
+    @override_settings(AGENT_MAX_LLM_CALLS=2)
+    def test_shared_budget_returns_actual_partial_results_without_extra_inference(self):
+        self.infer([call("b"), final("Actual B answer")])
+        self.assertEqual(self.run.status, "failed")
+        self.assertIn("Actual B answer", self.run.output)
+        self.assertIn("Unfinished", self.run.output)
+        self.assertEqual(self.run.agent_state["llm_calls"], 2)
+
+    @override_settings(AGENT_MAX_DEPTH=0)
+    def test_depth_limit_returns_error_without_invoking_child(self):
+        self.infer([call("b"), final("Cannot delegate further")])
+        self.assertEqual(len(self.run.agent_state["frames"]), 1)
+        self.assertIn("depth limit", self.requests[1][1][-1]["content"])
+
+    @override_settings(AGENT_MAX_ITERATIONS=1)
+    def test_iteration_budget_applies_independently_to_each_frame(self):
+        self.infer([call("b"), final("Actual contribution")])
+        self.assertEqual(self.run.status, "failed")
+        self.assertIn("Actual contribution", self.run.output)
+
+    def test_multiple_calls_are_serial_and_preserve_result_order(self):
+        response = call("b")
+        response["message"]["tool_calls"].extend(call("c")["message"]["tool_calls"])
+        self.infer([response, final("B result"), final("C result"), final("Root answer")])
+        root = self.run.agent_state["frames"][self.run.agent_state["root"]]
+        self.assertEqual([r["result"]["answer"] for r in root["results"]], ["B result", "C result"])
+
+    def test_protocol_correction_is_bounded_and_counted(self):
+        from .local_llm import InferenceProtocolError
+        def broken(model, messages, **kwargs):
+            raise InferenceProtocolError("Wrong function")
+            yield
+        with patch("core.local_llm.stream_structured_chat", side_effect=broken) as infer:
+            execute_chat_run(self.run.id)
+        self.run.refresh_from_db()
+        self.assertEqual(infer.call_count, 2)
+        self.assertEqual(self.run.agent_state["llm_calls"], 2)
+        self.assertEqual(self.run.status, "failed")
+
+    def test_invalid_ordinary_arguments_never_create_or_execute_tool_invocation(self):
+        self.graph["nodes"][0]["tools"] = ["read_resource"]
+        self.version.graph = self.graph
+        self.version.save()
+        ToolDefinition.objects.create(name="read_resource", input_schema={"resource_id": "integer"})
+        self.infer([call("read", name="read_resource", arguments={"resource_id": "wrong type"}), final("Invalid tool input corrected")])
+        self.assertFalse(ToolInvocation.objects.exists())
+        self.assertEqual(self.run.status, "completed")
+
+    def test_approval_resume_preserves_both_frames_and_does_not_repeat_call(self):
+        node = self.graph["nodes"][1]
+        node["tools"] = ["read_resource"]
+        self.version.graph = self.graph
+        self.version.save()
+        definition = ToolDefinition.objects.create(name="read_resource", description="Read", input_schema={"resource_id": "integer"})
+        self.infer([call("b"), call("read", name="read_resource", arguments={"resource_id": 1})])
+        self.assertEqual(self.run.status, "awaiting_approval")
+        original_root = self.run.agent_state["root"]
+        invocation = ToolInvocation.objects.get(chat_run=self.run)
+        def approved(tool, **kwargs):
+            tool.status, tool.result = "completed", {"content": "actual approved contents"}
+            tool.save()
+            return tool.result
+        with patch("core.views.execute", side_effect=approved):
+            response = self.client.post(f"/api/tool-invocations/{invocation.id}/approve")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, "queued")
+        self.infer([final("B used actual approved contents"), final("Root used B")])
+        self.assertEqual(self.run.status, "completed")
+        self.assertEqual(self.run.agent_state["root"], original_root)
+        self.assertEqual(ToolInvocation.objects.count(), 1)
+        self.assertEqual(self.run.agent_state["llm_calls"], 4)
+        self.assertIn("actual approved contents", json.dumps(self.requests[0][1]))
+
+    def test_flowrun_uses_same_recursive_loop(self):
+        run = FlowRun.objects.create(flow_version=self.version, conversation=self.conversation, task="Flow task")
+        self.infer([call("b"), final("Actual child"), call("c"), final("Actual other"), final("Root Flow answer")],
+                   runner=lambda: execute_flow(run.id))
+        run.refresh_from_db()
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(run.output, "Root Flow answer")
+        self.assertEqual(len(run.agent_state["frames"]), 3)
+        self.assertEqual(self.conversation.messages.filter(role="assistant").count(), 1)
+
+    def test_cancel_during_inference_cancels_whole_tree_without_final_message(self):
+        def cancel(model, messages, **kwargs):
+            ChatRun.objects.filter(pk=self.run.pk).update(cancel_requested=True)
+            yield final("Must not publish")
+        with patch("core.local_llm.stream_structured_chat", side_effect=cancel):
+            execute_chat_run(self.run.id)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, "cancelled")
+        self.assertFalse(self.conversation.messages.filter(role="assistant").exists())
+
+    def test_context_compaction_counts_rendered_tokens_and_retains_pairs_and_original(self):
+        self.infer([call("b"), final("X" * 20000), final("Summary")])
+        # Exercise the token-driven admission separately on the real saved pair.
+        session = AgentSession(self.run, self.graph, "default", self.message.content)
+        frame = session.state["frames"][session.state["root"]]
+        def count(model, messages, **kwargs):
+            return {"prompt_tokens": sum(len(m.get("content") or "") for m in messages) // 4, "context_limit": 2000}
+        with patch("core.local_llm.count_chat_tokens", side_effect=count) as counter:
+            session.admit(frame, session.registry(frame).definitions(), "auto", 384)
+        self.assertGreater(counter.call_count, 1)
+        self.assertTrue(session.state["artifacts"])
+        self.assertTrue(any("X" * 20000 in v for v in session.state["artifacts"].values()))
+        self.assertTrue(any(m.get("tool_calls") for m in frame["messages"]))
+        self.assertTrue(any(m["role"] == "tool" and m.get("tool_call_id") for m in frame["messages"]))
+
+    def test_graph_settings_survive_validation(self):
+        graph = deepcopy(self.graph)
+        graph["nodes"][0].update(tools=["read_resource"], memory=["project"], temperature=0.7,
+                                 maxTokens=256, description="Root description")
+        node = validate_graph(graph)["nodes"][0]
+        self.assertEqual(node["tools"], ["read_resource"])
+        self.assertEqual(node["memory"], ["project"])
+        self.assertEqual(node["temperature"], 0.7)

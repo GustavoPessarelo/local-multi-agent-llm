@@ -372,11 +372,13 @@ def tool_invocations(request, project_id: int):
 @require_POST
 def approve_tool(request, invocation_id: int):
     invocation = get_object_or_404(ToolInvocation, id=invocation_id, status="pending")
+    if not ToolInvocation.objects.filter(pk=invocation.pk, status="pending").update(status="approved"):
+        return JsonResponse({"error": "Tool approval is already being handled."}, status=409)
     invocation.status = "approved"
-    invocation.save(update_fields=["status"])
     AuditEvent.objects.create(project=invocation.project, event_type="tool_approved", payload={"invocation_id": invocation.id})
     try:
-        should_cancel = (lambda: ChatRun.objects.filter(id=invocation.chat_run_id, cancel_requested=True).exists()) if invocation.chat_run_id else None
+        should_cancel = ((lambda: ChatRun.objects.filter(pk=invocation.chat_run_id, cancel_requested=True).exists()) if invocation.chat_run_id else
+                         (lambda: FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=True).exists()) if invocation.flow_run_id else None)
         result = execute(invocation, should_cancel=should_cancel)
         assistant = None
         if invocation.conversation_id and not invocation.flow_run_id and not invocation.chat_run_id:
@@ -389,7 +391,8 @@ def approve_tool(request, invocation_id: int):
             except Exception as error:
                 assistant = Message.objects.create(conversation=invocation.conversation, role="assistant", content=f"A tool foi concluída, mas o modelo não pôde sintetizar a resposta: {error}")
         if invocation.flow_run_id:
-            start_flow_run(invocation.flow_run_id)
+            if FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=False).update(status="queued"):
+                start_flow_run(invocation.flow_run_id)
         if invocation.chat_run_id:
             chat_run = invocation.chat_run
             if not chat_run.cancel_requested:
@@ -413,6 +416,10 @@ def approve_tool(request, invocation_id: int):
         invocation.completed_at = timezone.now()
         invocation.save(update_fields=["status", "result", "completed_at"])
         AuditEvent.objects.create(project=invocation.project, event_type="tool_failed", payload={"invocation_id": invocation.id, "error": str(error)})
+        if invocation.chat_run_id:
+            ChatRun.objects.filter(pk=invocation.chat_run_id, cancel_requested=False).update(status="queued")
+        if invocation.flow_run_id and FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=False).update(status="queued"):
+            start_flow_run(invocation.flow_run_id)
         return JsonResponse({"error": str(error)}, status=400)
 
 
@@ -425,7 +432,8 @@ def decline_tool(request, invocation_id: int):
     invocation.save(update_fields=["status", "completed_at"])
     AuditEvent.objects.create(project=invocation.project, event_type="tool_declined", payload={"invocation_id": invocation.id})
     if invocation.flow_run_id:
-        start_flow_run(invocation.flow_run_id)
+        if FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=False).update(status="queued"):
+            start_flow_run(invocation.flow_run_id)
     if invocation.chat_run_id:
         chat_run = invocation.chat_run
         if not chat_run.cancel_requested:

@@ -1,0 +1,354 @@
+"""Recursive agents as tools, shared by ChatRun and FlowRun.
+
+Every inference generator is exhausted/closed before executing any tool. The
+saved frames are also the continuation across existing approval/worker pauses.
+"""
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+import json
+from time import monotonic
+from uuid import uuid4
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from . import local_llm
+from .agent_tools import ToolRegistry, function_schema, parse_arguments
+from .memory import memory_context
+from .models import ChatRun, ToolDefinition, ToolInvocation
+from .tools import ToolCancelledError, execute
+
+
+class AwaitingApproval(Exception):
+    pass
+
+
+class AgentCancelled(Exception):
+    pass
+
+
+@dataclass
+class AgentResult:
+    answer: str
+    status: str
+    invocation_id: str
+    error: str = ""
+
+
+class AgentSession:
+    def __init__(self, run, graph, default_model, objective, history=()):
+        self.run, self.graph, self.default_model, self.objective = run, graph, default_model, objective
+        self.nodes = {str(n["id"]): n for n in graph["nodes"]}
+        self.project = run.conversation.project if isinstance(run, ChatRun) else run.flow_version.flow.project
+        self.history = list(history)
+        self.state = deepcopy(run.agent_state) or {"frames": {}, "root": None, "llm_calls": 0, "findings": [], "artifacts": {}}
+        self.limits = self.state.setdefault("limits", {
+            "iterations": settings.AGENT_MAX_ITERATIONS, "depth": settings.AGENT_MAX_DEPTH,
+            "llm_calls": settings.AGENT_MAX_LLM_CALLS})
+        self.event_field = "events" if isinstance(run, ChatRun) else "trace"
+        self.current_field = "current_agent" if isinstance(run, ChatRun) else "current_node"
+
+    def save(self):
+        self.run.agent_state = self.state
+        self.run.save(update_fields=["agent_state"])
+
+    def check_cancel(self):
+        if type(self.run).objects.filter(pk=self.run.pk, cancel_requested=True).exists():
+            raise AgentCancelled("Cancelled by user.")
+
+    def emit(self, kind, frame=None, **payload):
+        self.run.refresh_from_db(fields=[self.event_field])
+        events = list(getattr(self.run, self.event_field) or [])
+        event = {"id": events[-1].get("id", len(events)) + 1 if events else 1, "type": kind,
+                 "at": timezone.now().isoformat(), "runId": self.run.id,
+                 "runType": "chat" if isinstance(self.run, ChatRun) else "flow", **payload}
+        if frame:
+            event.update(invocationId=frame["id"], parentInvocationId=frame["parent_id"],
+                         agentId=frame["agent_id"], nodeId=frame["agent_id"],
+                         agentName=self.nodes[frame["agent_id"]].get("name", frame["agent_id"]), depth=frame["depth"])
+        events.append(event)
+        setattr(self.run, self.event_field, events)
+        self.run.save(update_fields=[self.event_field])
+
+    def current(self, frame):
+        setattr(self.run, self.current_field, frame["agent_id"] if frame else "")
+        self.run.save(update_fields=[self.current_field])
+
+    def targets(self, agent_id):
+        return list(dict.fromkeys(str(e["target"]) for e in self.graph["edges"]
+            if str(e["source"]) == agent_id and str(e["target"]) in self.nodes))
+
+    def create_frame(self, agent_id, task, parent):
+        node = self.nodes[agent_id]
+        frame = {"id": uuid4().hex, "agent_id": agent_id, "parent_id": parent["id"] if parent else None,
+                 "depth": parent["depth"] + 1 if parent else 0, "task": task, "iterations": 0,
+                 "status": "running", "pending_calls": [], "next_call": 0, "children": {},
+                 "tool_invocations": {}, "model": node.get("model") or self.default_model,
+                 "started_at": timezone.now().isoformat(), "messages": [], "results": []}
+        self.state["frames"][frame["id"]] = frame
+        if not parent:
+            self.state["root"] = frame["id"]
+        self.save()
+        return frame
+
+    def build_messages(self, frame):
+        node = self.nodes[frame["agent_id"]]
+        system = (f"You are {node.get('name', frame['agent_id'])}.\n{node.get('systemPrompt') or node.get('prompt', '')}\n"
+                  "Use structured function calls for tools and delegation. Edges authorize calls; they do not require them. "
+                  "To invoke a specialist, use the function named call_agent with agent_id and task arguments. "
+                  "An agent ID is an argument, never a function name. "
+                  "Do not use the old DELEGATE/FINAL text protocol, even if older instructions mention it. "
+                  "When a child returns, examine its actual answer, revise or call other authorized agents if useful, "
+                  "then answer your caller. Never invent tool results. Only the root publishes the user answer.")
+        messages = [{"role": "system", "content": system}, {"role": "user", "content":
+            f"Original user objective:\n{self.objective}\n\nYour current task:\n{frame['task']}"}]
+        # Optional context is kept separate so it can be compacted without
+        # changing the objective/task or breaking assistant/tool message pairs.
+        context = []
+        if self.history:
+            context.append(("Conversation history", self.history))
+        memory = memory_context(self.project, frame["task"], node.get("memory", ["episodic", "long_term", "project"]))
+        if memory:
+            context.append(("Relevant project memory", memory))
+        if self.state["findings"]:
+            context.append(("Actual earlier specialist findings", self.state["findings"]))
+        resources = list(self.project.resources.values("id", "name"))
+        if resources:
+            context.append(("Available project resources", resources))
+        for label, value in context:
+            messages.append({"role": "user", "content": label + ":\n" + json.dumps(value, ensure_ascii=False)})
+        frame["optional_context"] = list(range(2, len(messages)))
+        return messages
+
+    def registry(self, frame):
+        registry = ToolRegistry()
+        targets = self.targets(frame["agent_id"])
+        if targets:
+            details = [{"id": t, "name": self.nodes[t].get("name", t), "description": self.nodes[t].get("description", "")}
+                       for t in targets]
+            registry.register("call_agent", "Invoke an authorized specialist and receive its actual answer. Targets: " + json.dumps(details),
+                {"type": "object", "properties": {"agent_id": {"type": "string", "enum": targets},
+                 "task": {"type": "string", "minLength": 1}}, "required": ["agent_id", "task"], "additionalProperties": False},
+                lambda args, call_id: self.call_agent(frame, args, call_id))
+        enabled = self.nodes[frame["agent_id"]].get("tools", getattr(self.run, "enabled_tools", []))
+        for definition in ToolDefinition.objects.filter(name__in=enabled, enabled=True):
+            if definition.name == "call_agent":
+                continue
+            registry.register(definition.name, definition.description, function_schema(definition),
+                lambda args, call_id, definition=definition: self.ordinary_tool(frame, definition, args, call_id))
+        return registry
+
+    def call_agent(self, parent, arguments, call_id):
+        target = arguments["agent_id"]
+        if target not in self.targets(parent["agent_id"]):
+            raise ValueError("Target is not authorized by an outgoing edge.")
+        if parent["depth"] >= self.limits["depth"]:
+            return {"status": "budget_exhausted", "answer": "", "error": "Recursion depth limit reached; specialist not invoked."}
+        child_id = parent["children"].get(call_id)
+        if not child_id:
+            child = self.create_frame(target, arguments["task"], parent)
+            child_id = parent["children"][call_id] = child["id"]
+            self.save()
+            self.emit("delegated", parent, childInvocationId=child_id, fromAgentId=parent["agent_id"],
+                      toAgentId=target, task=arguments["task"])
+        try:
+            result = run_agent(target, arguments["task"], self, parent, child_id)
+            self.emit("agent_resumed", parent, childInvocationId=child_id, childStatus=result.status)
+            return asdict(result)
+        finally:
+            self.current(parent)
+
+    def ordinary_tool(self, frame, definition, arguments, call_id):
+        self.check_cancel()
+        invocation_id = frame["tool_invocations"].get(call_id)
+        if not invocation_id:
+            with transaction.atomic():
+                invocation = ToolInvocation.objects.create(project=self.project, conversation=self.run.conversation,
+                    chat_run=self.run if isinstance(self.run, ChatRun) else None,
+                    flow_run=None if isinstance(self.run, ChatRun) else self.run, flow_node_id=frame["agent_id"],
+                    tool=definition, arguments=arguments, status="pending" if definition.requires_approval else "approved")
+                invocation_id = frame["tool_invocations"][call_id] = invocation.id
+                self.save()
+        invocation = ToolInvocation.objects.get(pk=invocation_id)
+        if invocation.status == "pending":
+            self.emit("tool_approval_required", frame, toolInvocationId=invocation.id, tool=definition.name, arguments=arguments)
+            self.save()
+            raise AwaitingApproval()
+        if invocation.status == "approved":
+            try:
+                execute(invocation, should_cancel=lambda: type(self.run).objects.filter(pk=self.run.pk, cancel_requested=True).exists())
+            except ToolCancelledError as exc:
+                invocation.status, invocation.result, invocation.completed_at = "cancelled", {"error": str(exc)}, timezone.now()
+                invocation.save(update_fields=["status", "result", "completed_at"])
+                raise AgentCancelled(str(exc)) from exc
+            except Exception as exc:
+                invocation.status, invocation.result, invocation.completed_at = "failed", {"error": str(exc)}, timezone.now()
+                invocation.save(update_fields=["status", "result", "completed_at"])
+        return {"status": invocation.status, "result": invocation.result, "tool_invocation_id": invocation.id}
+
+    def hints(self, frame):
+        targets = self.targets(frame["agent_id"])
+        hints = [{"agent_id": t, "model": self.nodes[t].get("model") or self.default_model,
+                  "depth": 1, "probability": (0.5 if frame["parent_id"] else 1.) / max(1, len(targets)),
+                  "relation": "call"} for t in targets]
+        if frame["parent_id"]:
+            parent = self.state["frames"][frame["parent_id"]]
+            hints.append({"agent_id": parent["agent_id"], "model": parent["model"], "depth": 1,
+                          "probability": 0.5 if targets else 1., "relation": "return"})
+            if parent.get("selected_variant"):
+                hints[-1]["precision_variant"] = parent["selected_variant"]
+        for hint in hints:
+            role = self.nodes[hint["agent_id"]].get("precisionRole")
+            if role:
+                hint["role"] = role
+        return hints
+
+    def admit(self, frame, definitions, choice, maximum):
+        # Recount the actual rendered template after every compaction. Retain
+        # complete protocol pairs; full originals remain in durable artifacts.
+        for _ in range(32):
+            self.check_cancel()
+            counts = local_llm.count_chat_tokens(frame["model"], frame["messages"], tools=definitions, tool_choice=choice)
+            if counts["prompt_tokens"] + maximum <= counts["context_limit"]:
+                frame["context_counts"] = counts
+                return
+            candidates = [i for i, m in enumerate(frame["messages"]) if
+                          (i in frame.get("optional_context", []) or m["role"] == "tool")
+                          and len(m.get("content") or "") > 160]
+            if not candidates:
+                raise ValueError("Original objective, current task and complete tool pairs exceed the rendered context budget.")
+            index = max(candidates, key=lambda i: len(frame["messages"][i]["content"]))
+            message = frame["messages"][index]
+            reference = f"invocation:{frame['id']}:message:{index}"
+            self.state["artifacts"].setdefault(reference, message["content"])
+            original = self.state["artifacts"][reference]
+            size = max(0, len(message["content"]) // 2 - 120)
+            message["content"] = original[:size] + f"\n[Context shortened to fit rendered token budget. Full persisted result: {reference}]"
+            self.emit("context_compacted", frame, reference=reference, promptTokens=counts["prompt_tokens"])
+            self.save()
+        raise ValueError("Unable to admit context within the configured model token limit.")
+
+
+def run_agent(agent, task, session, parent=None, invocation_id=None):
+    frame = session.state["frames"].get(invocation_id) if invocation_id else session.create_frame(agent, task, parent)
+    if frame.get("result"):
+        return AgentResult(**frame["result"])
+    session.current(frame)
+    frame["status"] = "running"
+    started = monotonic()
+    try:
+        session.check_cancel()
+        if not frame["messages"]:
+            frame["messages"] = session.build_messages(frame)
+            session.emit("agent_started", frame, model=frame["model"], objective=task,
+                         instruction=session.nodes[agent].get("systemPrompt", ""), status="running")
+            session.save()
+        registry = session.registry(frame)
+        definitions = registry.definitions()
+        while True:
+            session.check_cancel()
+            if frame["next_call"] < len(frame["pending_calls"]):
+                call = frame["pending_calls"][frame["next_call"]]
+                try:
+                    arguments = parse_arguments(call["function"]["arguments"])
+                    result = registry.execute(call["function"]["name"], arguments, call["id"])
+                except (AwaitingApproval, AgentCancelled):
+                    raise
+                except Exception as exc:
+                    result = {"status": "failed", "error": str(exc)}
+                frame["results"].append({"tool_call_id": call["id"], "result": result})
+                frame["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+                frame["next_call"] += 1
+                session.emit("tool_result", frame, toolCallId=call["id"], tool=call["function"]["name"], result=result)
+                session.save()
+                continue
+            if frame["iterations"] >= session.limits["iterations"] or session.state["llm_calls"] >= session.limits["llm_calls"]:
+                facts = "\n".join(json.dumps(r["result"], ensure_ascii=False) for r in frame["results"])
+                result = AgentResult("Partial result; execution budget exhausted. Unfinished task: " + task +
+                    ("\nActual contributions:\n" + facts if facts else "\nNo specialist result was obtained."), "budget_exhausted", frame["id"])
+                break
+            choice = "auto" if definitions else "none"
+            node = session.nodes[agent]
+            maximum = node.get("maxTokens") or settings.AGENT_MAX_TOKENS
+            session.admit(frame, definitions, choice, maximum)
+            frame["iterations"] += 1
+            session.state["llm_calls"] += 1
+            session.save()
+
+            def metrics(value):
+                selected = value.get("precision_selection", {}).get("selected_variant")
+                if selected:
+                    # Keep the public gateway alias. The engine pins its actual
+                    # variant by invocation ID without exposing private model IDs.
+                    frame["selected_variant"] = selected
+                session.emit("inference_metrics", frame, metrics=value)
+
+            # Exhausting and closing the generator releases the HTTP request
+            # (and the engine's generation lease) before any recursive call.
+            try:
+                with closing(local_llm.stream_structured_chat(frame["model"], frame["messages"], tools=definitions,
+                        tool_choice=choice, should_cancel=lambda: type(session.run).objects.filter(pk=session.run.pk, cancel_requested=True).exists(),
+                        run_id=session.run.id, agent_id=agent, session_id=f"{session.event_field}:{session.run.id}:{frame['id']}",
+                        graph_id=str(session.run.flow_version_id) if session.run.flow_version_id else None,
+                        invocation_id=frame["id"], parent_invocation_id=frame["parent_id"], successors=session.hints(frame),
+                        agent_role=node.get("precisionRole"), temperature=node.get("temperature", 0.2), max_tokens=maximum,
+                        on_metrics=metrics)) as stream:
+                    responses = list(stream)
+            except local_llm.InferenceProtocolError as exc:
+                session.check_cancel()
+                session.emit("inference_protocol_error", frame, error=str(exc))
+                if frame.get("protocol_corrections", 0) >= 1:
+                    raise
+                frame["protocol_corrections"] = 1
+                frame["messages"].append({"role": "user", "content":
+                    "Your last generation was rejected and no tools were executed: " + str(exc) +
+                    ". Return a valid final JSON envelope or a tool_calls JSON envelope using only the supplied function definitions. "
+                    "Delegation uses call_agent with agent_id and task arguments. Do not invent a function name."})
+                session.save()
+                continue
+            session.check_cancel()
+            if len(responses) != 1:
+                raise RuntimeError("Inference did not return a complete structured choice.")
+            response = responses[0]
+            message = response["message"]
+            seen = {c["id"] for m in frame["messages"] for c in m.get("tool_calls", [])}
+            if any(c["id"] in seen for c in message.get("tool_calls", [])):
+                raise ValueError("Inference reused a previous tool call ID.")
+            frame["messages"].append(message)
+            session.emit("assistant_response", frame, message=message, finishReason=response["finish_reason"], usage=response.get("usage"))
+            if response["finish_reason"] == "stop":
+                answer = (message.get("content") or "").strip()
+                if not answer:
+                    raise ValueError("Agent returned an empty answer.")
+                result = AgentResult(answer, "completed", frame["id"])
+                break
+            if response["finish_reason"] != "tool_calls" or not message.get("tool_calls"):
+                raise ValueError("Incomplete or length-limited agent response.")
+            frame["pending_calls"], frame["next_call"] = message["tool_calls"], 0
+            session.save()
+    except AwaitingApproval:
+        frame["status"] = "awaiting_approval"
+        session.save()
+        raise
+    except AgentCancelled:
+        frame["status"] = "cancelled"
+        session.save()
+        session.emit("agent_cancelled", frame, status="cancelled")
+        raise
+    except Exception as exc:
+        result = AgentResult("", "failed", frame["id"], str(exc))
+    frame["result"], frame["status"] = asdict(result), result.status
+    if result.answer:
+        session.state["findings"].append({"agent_id": agent, "invocation_id": frame["id"],
+                                           "answer": result.answer, "status": result.status})
+    session.save()
+    session.emit("agent_completed", frame, result=result.answer, status=result.status, error=result.error,
+                 durationMs=round((monotonic() - started) * 1000), decision="return" if parent else "final")
+    return result
+
+
+def execute_agents(run, graph, model, objective, history=()):
+    session = AgentSession(run, graph, model, objective, history)
+    return run_agent(str(graph["rootId"]), objective, session, invocation_id=session.state["root"])

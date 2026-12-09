@@ -50,6 +50,8 @@ class RequestTrace:
     route_protocol: bool = False
     session_id: str | None = None
     agent_role: str | None = None
+    invocation_id: str | None = None
+    parent_invocation_id: str | None = None
 
 
 @dataclass

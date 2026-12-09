@@ -1,6 +1,6 @@
 """Local OpenAI gateway; native engines retain their own batching and caches."""
 import argparse
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import json
 from threading import Event
 from types import SimpleNamespace
@@ -67,6 +67,46 @@ def create_gateway(config, transport=None):
             yield
 
     app = FastAPI(lifespan=lifespan)
+    agent_slot = anyio.Lock()
+
+    async def render_fallback(spec, public, body):
+        from transformers import AutoTokenizer
+        source = spec["tokenizers"][public]
+        if source not in tokenizers:
+            tokenizers[source] = await anyio.to_thread.run_sync(
+                lambda: AutoTokenizer.from_pretrained(source, local_files_only=True))
+        tokenizer = tokenizers[source]
+        rendered = []
+
+        def encode(messages):
+            rendered.extend(messages)
+            return tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+
+        target = SimpleNamespace(encode=encode)
+        if spec.get("tool_calling") == "native":
+            target.tokenizer = tokenizer
+        prompt, mode = await anyio.to_thread.run_sync(structured.encode, target,
+            body["messages"], body.get("tools") or [], body.get("tool_choice", "auto"))
+        return prompt, mode, rendered
+
+    @app.post("/v1/chat/tokenize")
+    async def tokenize(request: Request):
+        try:
+            body = (await request.json())
+            parsed = ChatRequest.model_validate(body)
+            structured.validate_request(body["messages"], parsed.tools or [], parsed.tool_choice)
+            engine, native = routes[body["model"]]
+            spec = engines[engine]
+            if engine == "pytorch":
+                response = await app.state.client.post(spec["url"].rstrip("/") + "/chat/tokenize",
+                    json={**body, "model": native})
+                return Response(response.content, status_code=response.status_code, media_type="application/json")
+            prompt, mode, _ = await render_fallback(spec, body["model"], body)
+            return {"prompt_tokens": len(prompt), "context_limit": spec["context_limit"], "tool_format": mode}
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            return JSONResponse({"error": {"message": str(exc), "code": "context_unavailable"}}, status_code=400)
+        except httpx.HTTPError:
+            return JSONResponse({"error": {"message": "Tokenizer backend unavailable.", "code": "backend_unavailable"}}, status_code=503)
 
     @app.get("/health")
     async def health():
@@ -124,19 +164,7 @@ def create_gateway(config, transport=None):
                             "code": "unsupported_tools"}}, status_code=400)
                     if capability == "json_envelope":
                         # Only tokenization is local; generation stays in the selected native engine.
-                        from transformers import AutoTokenizer
-                        source = spec["tokenizers"][public]
-                        if source not in tokenizers:
-                            tokenizers[source] = await anyio.to_thread.run_sync(
-                                lambda: AutoTokenizer.from_pretrained(source, local_files_only=True))
-                        tokenizer = tokenizers[source]
-                        target = SimpleNamespace(encode=lambda messages: tokenizer.apply_chat_template(
-                            messages, tokenize=True, add_generation_prompt=True))
-                        rendered = []
-                        target.encode = lambda messages: rendered.extend(messages) or tokenizer.apply_chat_template(
-                            messages, tokenize=True, add_generation_prompt=True)
-                        prompt, adapter = await anyio.to_thread.run_sync(structured.encode, target,
-                            body["messages"], tools, tool_choice)
+                        prompt, adapter, rendered = await render_fallback(spec, public, body)
                         limit = spec["context_limit"]
                         maximum = body.get("max_completion_tokens") or body.get("max_tokens") or min(512, limit - len(prompt))
                         if maximum <= 0 or len(prompt) + maximum > limit:
@@ -172,7 +200,11 @@ def create_gateway(config, transport=None):
             headers = {}
         if is_structured and engine != "pytorch" and requested_stream:
             async def generate_native(emit):
-                response = await app.state.client.post(spec["url"].rstrip("/") + "/chat/completions", json=body)
+                # Agent calls are serial across this gateway. Ordinary native
+                # clients retain their existing batching behavior. The slot is
+                # released before a caller can execute tools or invoke a child.
+                async with agent_slot if request.headers.get("x-local-invocation-id") else nullcontext():
+                    response = await app.state.client.post(spec["url"].rstrip("/") + "/chat/completions", json=body)
                 if not response.is_success:
                     raise structured.StructuredOutputError(f"{engine} returned HTTP {response.status_code}: {response.text[:500]}")
                 payload = normalize_payload(response.json(), adapter, tools, tool_choice, public)

@@ -10,6 +10,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from .contracts import ToolArguments
+from .agent_tools import function_schema, validate_arguments
 from .models import AuditEvent, Resource, ToolDefinition, ToolInvocation
 
 BUILTIN_TOOLS = [
@@ -46,6 +47,7 @@ def resource_path(resource: Resource) -> Path:
 
 def execute(invocation: ToolInvocation, should_cancel=None) -> dict:
     _check_cancel(should_cancel)
+    validate_arguments(invocation.arguments, function_schema(invocation.tool))
     args = ToolArguments.model_validate(invocation.arguments)
     resource = Resource.objects.get(id=args.resource_id, project=invocation.project)
     path = resource_path(resource)

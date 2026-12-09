@@ -318,6 +318,7 @@ class PyTorchBackend:
                 "request_id": trace.request_id, "run_id": trace.run_id, "agent_id": trace.agent_id,
                 "session_id": trace.session_id,
                 "agent_role": trace.agent_role,
+                "invocation_id": trace.invocation_id, "parent_invocation_id": trace.parent_invocation_id,
                 "attention_kernel": self.attention_kernel,
                 "cuda_allocator": torch.cuda.memory.get_allocator_backend(),
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,

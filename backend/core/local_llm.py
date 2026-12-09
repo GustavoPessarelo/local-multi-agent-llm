@@ -9,6 +9,10 @@ import httpx
 from django.conf import settings
 
 
+class InferenceProtocolError(RuntimeError):
+    pass
+
+
 def _loopback_url(value: str, setting: str) -> str:
     value = value.rstrip("/")
     parsed = urlparse(value)
@@ -155,9 +159,15 @@ def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should
     """Yield one validated choice after all deltas; never expose partial calls."""
     payload = _chat_payload(model, messages, True, tools, tool_choice)
     payload["stream_options"] = {"include_usage": True}
+    payload["temperature"] = metadata.get("temperature", 0.2)
+    if metadata.get("max_tokens"):
+        payload["max_tokens"] = metadata["max_tokens"]
     headers = _inference_headers(metadata.get("run_id"), metadata.get("agent_id"),
         metadata.get("successors", ()), on_metrics, metadata.get("graph_id"), False,
         metadata.get("session_id"), metadata.get("agent_role"))
+    for field in ("invocation_id", "parent_invocation_id"):
+        if metadata.get(field):
+            headers["X-Local-" + field.replace("_", "-")] = metadata[field]
     message, calls, finish, usage = {"role": "assistant", "content": None}, {}, None, None
     if should_cancel and should_cancel():
         return
@@ -172,6 +182,8 @@ def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should
                 break
             chunk = json.loads(line[6:])
             if chunk.get("error"):
+                if chunk["error"].get("code") == "invalid_tool_output":
+                    raise InferenceProtocolError(chunk["error"].get("message", "Invalid structured output."))
                 raise RuntimeError(chunk["error"].get("message", "Local inference failed."))
             if on_metrics and chunk.get("local_metrics"):
                 on_metrics(chunk["local_metrics"])
@@ -191,3 +203,13 @@ def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should
     if calls:
         message["tool_calls"] = [calls[i] for i in sorted(calls)]
     yield {**_structured_choice({"index": 0, "message": message, "finish_reason": finish}, tools, tool_choice), "usage": usage}
+
+
+def count_chat_tokens(model, messages, *, tools, tool_choice="auto"):
+    response = httpx.post(f"{base_url()}/chat/tokenize", json={"model": model, "messages": messages,
+        "tools": tools, "tool_choice": tool_choice}, timeout=30)
+    response.raise_for_status()
+    counts = response.json()
+    if type(counts.get("prompt_tokens")) is not int or type(counts.get("context_limit")) is not int:
+        raise RuntimeError("Inference service did not supply rendered token counts.")
+    return counts

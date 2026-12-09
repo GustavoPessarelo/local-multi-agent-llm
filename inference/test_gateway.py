@@ -101,6 +101,10 @@ class GatewayTests(TestCase):
                 self.assertEqual(choice["finish_reason"], "tool_calls")
                 self.assertIsNone(choice["message"]["content"])
                 self.assertNotIn("invented", response.text)
+                counted = client.post("/v1/chat/tokenize", json=body)
+                self.assertEqual(counted.status_code, 200, counted.text)
+                self.assertGreater(counted.json()["prompt_tokens"], len("calculate"))
+                self.assertEqual(counted.json()["context_limit"], 4096)
                 self.assertEqual(client.post("/v1/chat/completions", json={**body, "max_tokens": 4096}).status_code, 400)
         with TestClient(create_gateway(self.config(), httpx.MockTransport(upstream))) as client:
             self.assertEqual(client.post("/v1/chat/completions", json=body).json()["error"]["code"], "unsupported_tools")

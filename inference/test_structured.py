@@ -103,6 +103,9 @@ class StructuredTests(TestCase):
             self.assertFalse(backend.last_trace.route_protocol)
             self.assertTrue(backend.assert_no_emit)
             self.assertGreater(response.json()["usage"]["prompt_tokens"], len("calculate"))
+            counted = client.post("/v1/chat/tokenize", json=body).json()
+            self.assertEqual(counted["prompt_tokens"], response.json()["usage"]["prompt_tokens"])
+            self.assertEqual(counted["context_limit"], backend.context_limit)
             response = client.post("/v1/chat/completions", json={**body, "stream": True})
             events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
             calls = events[1]["choices"][0]["delta"]["tool_calls"]

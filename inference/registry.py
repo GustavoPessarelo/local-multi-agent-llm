@@ -113,7 +113,8 @@ class RegistryModel:
                 entry, selection = self.registry.precision_policy.select(self.model_id, prompt, trace)
                 selection["selection_overhead_ms"] = elapsed_ms(selected_at)
                 selection.update(request_id=trace.request_id, run_id=trace.run_id, agent_id=trace.agent_id,
-                                 agent_role=trace.agent_role, session_id=trace.session_id)
+                                 agent_role=trace.agent_role, session_id=trace.session_id,
+                                 invocation_id=trace.invocation_id, parent_invocation_id=trace.parent_invocation_id)
                 record_metrics("precision_decision", selection, self.registry.metrics_path)
                 result = self.registry.generate(entry, prompt, options, trace, cancelled, emit)
                 if result.metrics.get("residency") is not None:

@@ -21,6 +21,25 @@ from .transfers import ParameterLayout, TransferOptions, PinnedPool
 
 
 class PrecisionTests(TestCase):
+    def test_invocation_keeps_variant_across_child_return(self):
+        from .precision import AdaptivePrecision, PrecisionChoice
+        from unittest.mock import Mock
+        policy = AdaptivePrecision.__new__(AdaptivePrecision)
+        policy.registry = SimpleNamespace(aliases={"int4": object(), "bf16": object()})
+        policy.previous = {}
+        policy.choose = Mock(return_value=PrecisionChoice("int4", 1, 1, "fixture"))
+        parent = RequestTrace("request", 0, agent_id="root", invocation_id="parent")
+        _, first = policy.select("auto", [1], parent)
+        policy.record("auto", parent, first["selected_variant"])
+        policy.choose.return_value = PrecisionChoice("bf16", 1, 1, "changed pressure")
+        child = replace(parent, agent_id="child", invocation_id="child", parent_invocation_id="parent")
+        _, selected_child = policy.select("auto", [1], child)
+        _, resumed = policy.select("auto", [1, 2], parent)
+        self.assertEqual(selected_child["selected_variant"], "bf16")
+        self.assertEqual(resumed["selected_variant"], "int4")
+        self.assertEqual(resumed["reason"], "pinned_for_invocation")
+        self.assertEqual(policy.choose.call_count, 2)
+
     def test_dense_sdpa_workspace_is_reserved_for_long_prefill(self):
         from .pytorch_backend import PyTorchBackend
         backend = PyTorchBackend(ModelKey("fixture", "local", "bfloat16"), "", 2048, 16)

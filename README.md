@@ -1288,4 +1288,66 @@ matched tool result, and execution record are saved in
 `inference/structured-demo-result.json`. Earlier premature final output is handled
 by accepting only the first complete validated call envelope. The previously
 queued application worker smoke test remains a separate integration issue.
-No inference benchmarks were repeated. Steps 2 and 3 remain unimplemented.
+No inference benchmarks were repeated. Recursive execution is described below.
+
+
+## Recursive agent execution (architecture Step 2)
+
+ChatRun and FlowRun now share `core.agent_loop.run_agent`. Outgoing edges authorize
+`call_agent(agent_id, task)`; they do not define execution order. Each invocation
+has private structured messages and a unique ID. Children return actual answers
+and status to their caller, which can delegate again, revisit an agent, or answer.
+Only the root publishes the user turn. The existing saved graphs remain usable;
+node tools, memory selection, descriptions, temperature and maxTokens survive
+version validation. Existing cyclic-graph rejection remains in place.
+
+The function registry exposes enabled resource tools using their existing handlers
+and permissions. JSON Schema validation runs before execution, including after
+approval. A pending approval saves the complete recursive continuation in the
+run's `agent_state`; approval, decline or tool failure resumes it without replaying
+completed child/tool work. Cancellation propagates through the whole call tree.
+Actual messages, tool arguments/results, child IDs, usage and findings are retained
+in the existing run JSON state/events, using migration `0007_recursive_agent_state`.
+
+Limits default to 12 iterations per invocation, child depth 3 (root depth 0), and
+32 total LLM calls, including one optional corrective protocol attempt. Configure
+`AGENT_MAX_ITERATIONS`, `AGENT_MAX_DEPTH`, `AGENT_MAX_LLM_CALLS` and
+`AGENT_MAX_TOKENS` in the existing environment. Exhaustion produces an explicitly
+unfinished partial result containing actual contributions; it is not successful
+completion. Ordinary tools and agent invocations execute serially. Inference HTTP
+streams close before any tool executes, and the gateway serializes structured
+agent requests while preserving ordinary native-client batching.
+
+`/v1/chat/tokenize` supplies actual rendered prompt counts for context admission.
+The client reserves generation space, shortens bulky optional context/tool content
+only when needed, preserves complete assistant/tool pairs and the original task,
+and stores full originals behind disclosed references in `agent_state.artifacts`.
+Counts are recomputed after compaction; unavailable token counting fails explicitly.
+Native deployments must configure a matching local tokenizer/context limit.
+Invocation-specific session prefixes remain stable on parent resume. Invocation
+and parent headers reach the custom backend, return-to-parent model hints augment
+permitted child hints, and adaptive precision stays pinned within an invocation.
+The legacy early DELEGATE detector is disabled for these structured requests.
+
+Run one bounded real collaboration using an existing local model:
+
+```powershell
+.\.venv314\Scripts\python.exe backend/manage.py migrate
+.\.venv314\Scripts\python.exe backend/manage.py demo_recursive_agents --model trtllm/Qwen2.5-3B-Instruct
+```
+
+The recorded run in `experiments/recursive-demo-result.json` used the existing
+TensorRT-LLM Qwen 3B backend. Root received pricing's actual answer, resumed,
+then delegated to shipping twice and produced its own final answer. Seven LLM
+calls included one corrective protocol attempt. This demonstrates serial returns,
+subsequent delegation and repeated invocation without a hardcoded execution order.
+The demonstration invokes the persisted executor directly, not the previously
+blocked general worker queue.
+
+The model's task answer was incorrect: it invented free shipping despite the
+configured 19-dollar freight policy, reporting 391 instead of the expected 410.
+The trace records that quality failure separately from successful orchestration;
+no answers or tool results were fabricated by the executor. Deterministic tests
+also verify nested recursion, repeat calls, approvals, permissions, cancellation,
+budgets and root-only publication. No inference benchmarks were rerun. Step 3 and
+frontend changes are not included.

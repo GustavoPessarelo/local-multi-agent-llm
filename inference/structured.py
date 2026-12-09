@@ -207,7 +207,7 @@ def parse(text, finish, mode, tools, choice):
         for call in calls:
             name, args = validate_call(call)
             if name not in {t["function"]["name"] for t in tools} or choice == "none":
-                raise ValueError("Model requested an unavailable function.")
+                raise ValueError(f"Model requested unavailable function {name!r}; available: {[t['function']['name'] for t in tools]}.")
             if isinstance(choice, dict) and name != choice["function"]["name"]:
                 raise ValueError("Model did not honor the selected function.")
             definition = next(t["function"] for t in tools if t["function"]["name"] == name)

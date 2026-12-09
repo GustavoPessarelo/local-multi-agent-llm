@@ -254,7 +254,8 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
                              request.headers.get("x-local-agent-id"), tuple(successors),
                              request.headers.get("x-local-graph-id"),
                              request.headers.get("x-local-agent-protocol") == "delegate-v1" and not is_structured,
-                             request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"))
+                             request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"),
+                             request.headers.get("x-local-invocation-id"), request.headers.get("x-local-parent-invocation-id"))
         options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
@@ -303,6 +304,25 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
         if include_metrics:
             payload["local_metrics"] = result.metrics
         return payload
+
+    @app.post("/v1/chat/tokenize")
+    async def tokenize(body: ChatRequest):
+        try:
+            target = backend.resolve(body.model) if hasattr(backend, "resolve") else backend
+            if not hasattr(backend, "resolve") and body.model != backend.model_id:
+                raise KeyError(body.model)
+            messages = chat_messages(body)
+            structured.validate_request(messages, body.tools or [], body.tool_choice)
+            if body.tools is not None or any(m.get("tool_calls") or m["role"] == "tool" for m in messages):
+                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice)
+            else:
+                prompt = await anyio.to_thread.run_sync(target.encode, messages)
+                mode = "text"
+            return {"prompt_tokens": len(prompt), "context_limit": target.context_limit, "tool_format": mode}
+        except KeyError:
+            return error("Model is not registered.", "model_not_found", 404)
+        except ValueError as exc:
+            return error(str(exc), "invalid_request_error", 400)
 
     return app
 

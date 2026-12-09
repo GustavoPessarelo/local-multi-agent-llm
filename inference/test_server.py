@@ -51,12 +51,15 @@ class ServerTest(TestCase):
                       "parent_agent_id": "router", "depth": 1}]
             response = client.post(self.url, json=self.payload, headers={
                 "x-local-successors": json.dumps(hints), "x-local-graph-id": "version-3", "x-local-session-id": "chat-4",
-                "x-local-agent-id": "router", "x-local-agent-role": "routing", "x-local-agent-protocol": "delegate-v1"})
+                "x-local-agent-id": "router", "x-local-agent-role": "routing", "x-local-agent-protocol": "delegate-v1",
+                "x-local-invocation-id": "inv-child", "x-local-parent-invocation-id": "inv-parent"})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(backend.last_trace.successors, tuple(hints))
             self.assertEqual(backend.last_trace.graph_id, "version-3")
             self.assertEqual(backend.last_trace.session_id, "chat-4")
             self.assertEqual(backend.last_trace.agent_role, "routing")
+            self.assertEqual(backend.last_trace.invocation_id, "inv-child")
+            self.assertEqual(backend.last_trace.parent_invocation_id, "inv-parent")
             self.assertTrue(backend.last_trace.route_protocol)
             hints[0]["probability"] = float("nan")
             self.assertEqual(client.post(self.url, json=self.payload,
