@@ -5,6 +5,129 @@ montar sistemas multiagentes em um canvas low-code. A aplicação usa somente um
 servidor de inferência OpenAI-compatible em loopback e rejeita endpoints de
 modelos externos.
 
+## Inference optimizations
+
+Local Agent Studio combines the existing Angular/Django agent application with
+a graph-aware heterogeneous inference engine. The engineering target is one
+RTX 5070 (12 GB), a Ryzen 9 7950X and 64 GB host RAM: run models larger than
+VRAM, reduce weight transfers, and retain useful model and KV state under
+explicit memory budgets. Qwen2.5 0.5B, 3B and 7B checkpoints are reused locally.
+The application retains its OpenAI-compatible API and per-agent model selection.
+
+| Stage | Implemented capability | Execution status |
+|---|---|---|
+| 1 | Direct PyTorch BF16 autoregressive inference, streaming and timing | Windows GPU baseline |
+| 2 | Explicit layer placement, CPU execution and on-demand CPU-weight offload | 3B and larger-than-VRAM 7B BF16 executed |
+| 3 | Shared GPU/RAM registry; cached CPU masters; on-demand, LRU, LFU and cost policies | Matched model-access replays |
+| 4 | Pinned pools, nonblocking CUDA streams/events, double buffering, packed staging and layer lookahead | CUDA-event/profiler measurements |
+| 5 | Reachable-successor model prediction, cost-aware residency, early DELEGATE prefetch and cancellation | Deterministic, branching, repeated and wrong-route traces; offline oracle reference |
+| 6 | Persistent token-prefix KV reuse, pooling, CPU/GPU placement, cost-aware eviction and joint admission | Matched 2K workloads plus separate 2K–32K capacity experiments |
+| 7 | Packed INT8/INT4/NF4, per-module mixed precision and calibrated request-boundary adaptive selection | Static variants measured; adaptive end-to-end validation remains unfinished |
+| 8 | OpenAI gateway, backend-qualified model IDs, isolated native-engine launchers | Windows PyTorch and WSL2 vLLM 3B BF16 measured; TensorRT-LLM pending execution validation |
+
+### Main measured results
+
+These are **separate experiments**, not successive multipliers on one benchmark.
+Steps 1–7 ran on Windows; vLLM ran on Ubuntu WSL2. Most results are small warm
+replays, not production-scale estimates. Exact values, sample counts and source
+SHA-256 hashes are retained in [the plotting data](docs/figures/measurements.json).
+
+| Experiment | Saved result | Interpretation |
+|---|---|---|
+| 3B BF16 placement, same 11 agent calls and 8 GiB GPU budget | Peak CUDA allocation **5.81 → 4.74 GiB**; generation time **3.54 → 12.73 s** with weight offload | A memory–latency trade-off, not a speed improvement; warmup/load excluded |
+| Step 3 residency, same 12-request trace | On-demand **26.08 s**, LRU **23.05 s** | **1.13×** replay speedup; one warm trace per policy |
+| Step 4 CUDA, LRU validated ablation | Sync → packed: exposed layer-transfer wait **13.47 → 11.42 s**; replay **22.62 → 20.06 s** | **15.3%** less exposed wait and **1.13×** replay speedup; one run/stage |
+| Step 5 deterministic chain, two runs/policy | Cost **22.70 s**, graph prefetch **21.68 s**; switch H2D including speculation **28.46 → 25.70 GiB** | Modest **1.05×** latency gain; graph prefetch does not consistently beat LRU on every trace |
+| Step 6 3B BF16, warm 8K capacity request | DynamicCache TTFT **1,054 → 525 ms** with joint prefix caching; **8,183/8,184** prompt tokens reused | **2.01×** TTFT speedup, one paired sample; at 2K, restore overhead instead increased TTFT **234 → 390 ms** |
+| Step 7 7B weights | BF16 **14.185 GiB** → NF4 **4.514 GiB** | **3.14×** weight compression; NF4 weights fit the existing 5 GiB placement budget without CPU weight layers |
+| Step 7 matched model replay, two runs | BF16 **20.52 s** → NF4 **9.05 s**; 7B mean TPOT **783.6 → 34.6 ms** | **2.27×** replay speedup; precision and quality change, so token equivalence is not claimed |
+
+![Packed weight footprints](docs/figures/01_quantization_memory.png)
+
+The small Step 8 comparison uses Qwen2.5-3B-Instruct BF16, context 2048, greedy
+generation (temperature 0, seed 42), two warm serial 32-token requests and one
+batch of three concurrent requests. These are **Windows PyTorch versus WSL2
+vLLM configurations**, not a controlled engine-only comparison. The Windows
+environment used PyTorch 2.10.0+cu128; the successful vLLM environment used
+vLLM 0.35.0 and PyTorch 2.14.0+cu130 with eager execution.
+
+| Configuration | TTFT (ms) | TPOT (ms) | Serial tokens/s | Request latency (s) | Peak device VRAM / process-tree RAM (GiB) | Concurrency-3 tokens/s |
+|---|---:|---:|---:|---:|---:|---:|
+| PyTorch / Windows | 102.09 | 43.25 | 20.24 | 1.583 | 9.26 / 6.35 | 22.45 |
+| vLLM / Ubuntu WSL2 | 58.09 | 30.19 | 32.39 | 0.994 | 10.77 / 4.15 | 76.45 |
+
+The recorded vLLM configuration delivered **1.60×** serial and **3.41×**
+concurrent throughput, while using more device VRAM. TTFT/TPOT are observed
+from HTTP text streaming and actual output token counts; text buffering means
+they are not exact device token timestamps. Memory is sampled every 20 ms
+during the warm workload: device usage includes display allocations and RSS
+sums process trees, potentially double-counting shared pages. OS memory
+accounting and runtime versions differ. No cold-load peak or TensorRT-LLM
+performance number is inferred. Raw sources are `data/inference/step8/` files
+`pytorch-3b.json` and `vllm-3b-bf16.json`.
+
+![PyTorch and vLLM configuration comparison](docs/figures/08_pytorch_vllm.png)
+
+### Quality and experimental boundaries
+
+The expanded quantization quality pilot has **32 held-out direct tasks per
+model/variant**, separate from calibration, spanning routing, reasoning, coding
+and final-answer formatting. BF16 scored **18/32 (3B)** and **16/32 (7B)**;
+NF4 scored **16/32** for both. Selective mixed precision scored **16/32 (3B)**
+and **18/32 (7B)**. These small descriptive results do not establish a
+2-percentage-point non-inferiority margin or broad reasoning/coding quality.
+The quality figure includes Wilson intervals, not confidence intervals on
+paired differences.
+
+Application DELEGATE/FINAL protocol quality is a separate, weaker result:
+on the same first 12 workflow fixtures, INT8 completed **5/12** correctly,
+INT4 **2/12**, mixed **2/12**, and NF4 **4/12**. All these attempts reached
+completion; completion is not functional success. The BF16 application run
+had **32/33 infrastructure failures** and is excluded from the workflow
+latency comparison. A faster incorrect workflow is not a quality improvement.
+No adaptive-policy benchmark or successful multi-model quantized co-residency
+experiment is claimed. TensorRT-LLM remains pending execution validation;
+multi-GPU execution is outside the implemented scope.
+
+![KV reuse and context capacity](docs/figures/05_kv_reuse.png)
+
+### Figures and reproduction
+
+All figures use English labels, explicit units, colorblind-accessible colors,
+300-DPI PNG exports and editable SVG text. Sources are only saved artifacts;
+the plotting script does not import inference code, load models or use CUDA.
+Resumed replay files use the last record per request index. Graph cases and
+long-context KV configurations are kept separate; speedup ratios are never
+multiplied across stages. No missing measurement is filled with a zero.
+
+| Figure | PNG | SVG |
+|---|---|---|
+| Quantization vs. packed weight footprint | [01](docs/figures/01_quantization_memory.png) | [SVG](docs/figures/01_quantization_memory.svg) |
+| Quantization vs. decode latency | [02](docs/figures/02_quantization_decode.png) | [SVG](docs/figures/02_quantization_decode.svg) |
+| Quantization vs. workflow latency | [03](docs/figures/03_quantization_workflow.png) | [SVG](docs/figures/03_quantization_workflow.svg) |
+| CUDA transfer optimization | [04](docs/figures/04_cuda_transfers.png) | [SVG](docs/figures/04_cuda_transfers.svg) |
+| KV reuse, context capacity and TTFT | [05](docs/figures/05_kv_reuse.png) | [SVG](docs/figures/05_kv_reuse.svg) |
+| Residency and graph scheduling | [06](docs/figures/06_residency_graph.png) | [SVG](docs/figures/06_residency_graph.svg) |
+| Preliminary quality–performance trade-off | [07](docs/figures/07_quality_performance.png) | [SVG](docs/figures/07_quality_performance.svg) |
+| PyTorch / vLLM configuration comparison | [08](docs/figures/08_pytorch_vllm.png) | [SVG](docs/figures/08_pytorch_vllm.svg) |
+| Independently normalized speedups | [09](docs/figures/09_normalized_speedups.png) | [SVG](docs/figures/09_normalized_speedups.svg) |
+| Concurrent throughput | [10](docs/figures/10_concurrent_throughput.png) | [SVG](docs/figures/10_concurrent_throughput.svg) |
+
+With an existing Python environment containing Matplotlib and NumPy:
+
+```powershell
+# Re-extract the existing local artifacts and render all ten figures:
+python experiments/plot_inference.py
+# Render from committed derived values when private raw artifacts are absent:
+python experiments/plot_inference.py --snapshot docs/figures/measurements.json
+```
+
+The selected source families are `offload-final`, `multi-step3-final`,
+`cuda-step4/validated`, `graph-step5-matched`, `kv-step6-capacity-async`,
+`quant-step7` and `step8`. The 2K–32K KV capacity plots specifically use cuDNN
+SDPA, `cudaMallocAsync` and a 2 GiB host KV sublimit within the 32 GiB host
+budget; they are not merged with the default-attention 2K replay results.
+
 ## O que já funciona
 
 - chat single-agent e multiagente com streaming;
@@ -29,11 +152,23 @@ Angular ──proxy /api──► Django :8000 ──► SQLite
                             ├──► worker persistente de agentes
                             ├──► memória/resources/tools locais
                             └──► API OpenAI-compatible
-                                      └──► PyTorch :1235 ou LM Studio :1234
+                                      └──► Local gateway :1235
+                                             ├──► Windows PyTorch :1237
+                                             │      ├──► model registry / precision variants
+                                             │      ├──► graph-aware residency / prefetch
+                                             │      └──► shared weight, KV and staging budgets
+                                             ├──► WSL2 vLLM :1238
+                                             │      └──► native batching, kernels and KV cache
+                                             └──► TensorRT-LLM :1239 (pending validation)
 ```
 
 O frontend nunca chama a LLM diretamente. O backend aceita apenas
 `127.0.0.1`, `localhost` ou `::1` em `LOCAL_LLM_BASE_URL`.
+Standalone PyTorch serving can still use port 1235; LM Studio on port 1234
+remains optional. Backend-qualified model IDs select the configured gateway
+route. Native engines own their batching and KV internals; the application
+worker/orchestration architecture is unchanged. GPU engines were benchmarked
+separately; the diagram does not imply simultaneous residency of all engines.
 
 ## Requisitos
 
@@ -900,26 +1035,51 @@ remain PyTorch aliases. Unavailable engines return 503; precision/backend never
 changes silently. `/health` lists engine readiness. Start only one GPU engine
 at a time for comparisons; the gateway does not load models or schedule agents.
 
-Keep the Windows `.venv-inference` unchanged. In Ubuntu WSL2, install each native
-engine separately (Python 3.12, CUDA-capable driver, `python3-venv`, `libnuma1`
-and OpenMPI development libraries):
+Keep the Windows `.venv-inference` unchanged. The successful manual vLLM
+installation uses **Ubuntu 24.04 on WSL2, Python 3.12**, a **user-owned virtual
+environment at `~/venvs/vllm`**, **vLLM 0.35.0** and **PyTorch 2.14.0+cu130**.
+The `python3.12-dev` package is required: it resolves the Triton compilation
+failure caused by a missing `Python.h`. Run package installation and vLLM as
+the regular Linux user; only the system package command needs `sudo`.
 
 ```bash
-python3 -m venv /opt/local-agent-vllm
-/opt/local-agent-vllm/bin/pip install -r inference/requirements-vllm.txt
-python3 -m venv /opt/local-agent-trtllm
-/opt/local-agent-trtllm/bin/pip install --extra-index-url https://pypi.nvidia.com -r inference/requirements-trtllm.txt
+sudo apt-get update
+sudo apt-get install -y python3.12-venv python3.12-dev libnuma1
+mkdir -p ~/venvs
+python3.12 -m venv ~/venvs/vllm
+source ~/venvs/vllm/bin/activate
+python -m pip install torch==2.14.0+cu130 --index-url https://download.pytorch.org/whl/cu130
+python -m pip install vllm==0.35.0
+vllm download-kernels
 
 # Run from the mounted repository, using the existing local checkpoints.
-/opt/local-agent-vllm/bin/python -m inference.native vllm --size 3b
-# Stop vLLM before launching TensorRT-LLM:
-/opt/local-agent-trtllm/bin/python -m inference.native trtllm --size 3b
+cd /mnt/d/Gustavo/Projetos/multiagentes/local-multi-agent-llm
+~/venvs/vllm/bin/python -m inference.native vllm --size 3b
+```
+
+**Qwen2.5-3B-Instruct BF16 inference succeeded on the RTX 5070** in this
+environment. The saved result is
+`data/inference/step8/vllm-3b-bf16.json`; the original checkpoint was reused.
+The benchmark records eager execution and context 2048. The launcher defaults
+documented below are configuration options, not proof that every option was
+used in the manual benchmark.
+
+**TensorRT-LLM remains pending execution validation**, including installation
+completion, GPU compatibility and model execution. Its isolated Linux
+requirements and launcher are provided, but no throughput/latency result is
+claimed. A future setup should use its own user-owned environment, install the
+OpenMPI prerequisites and `inference/requirements-trtllm.txt` with NVIDIA's
+package index, and stop the other GPU engine before launching it:
+
+```bash
+# Only after a compatible TensorRT-LLM environment has been installed:
+~/venvs/trtllm/bin/python -m inference.native trtllm --size 3b
 ```
 
 `inference.native` uses native BF16 execution, context 2048, maximum three
 concurrent sequences and one visible GPU. vLLM uses eager execution and a 0.67
 GPU memory fraction; the 7B BF16 configuration requests 10 GB native CPU weight
-offload. TensorRT-LLM uses its optimized PyTorch executor, not our custom engine,
+offload. The TensorRT-LLM launcher targets its optimized PyTorch executor,
 with native inflight batching/KV management. Its 7B BF16 weights exceed this
 GPU's memory; successful deployment requires a supported native quantized
 checkpoint/engine or offload configuration. No equivalence to our packed
@@ -945,24 +1105,19 @@ text prevents exact device token timing. RSS sums the server process tree
 Warm workload peaks exclude checkpoint loading. Do not compare these values
 with differently scoped device-event or cold-start measurements.
 
-On this workstation the Step 8 installation attempt created Ubuntu 24.04 WSL2
-and verified RTX 5070 access. Native engine installation was blocked when the
-WSL virtual disk exhausted C: and remounted read-only (vLLM: EIO;
-TensorRT-LLM: EROFS). Relocation to `data/wsl/Ubuntu-24.04` completed and recovered
-host disk space. One final installation retry per environment was capped at
-240 seconds; both ended before dependency installation completed. These are
-incomplete installations, not evidence that the GPU or models are unsupported.
-Native backends have not been execution-validated here; their choices
-return an explicit unavailable error until the isolated services are installed
-and started. Windows PyTorch serving remains available. The two PyTorch
-measurement files are in the ignored `data/inference/step8/` directory; no
-native performance numbers are inferred from them.
+The initial automated installation filled C: and remounted the new WSL virtual
+disk read-only. Relocation to `data/wsl/Ubuntu-24.04` recovered disk space; the
+successful manual vLLM installation above supersedes that earlier incomplete
+attempt. TensorRT-LLM is still unvalidated. Gateway choices return an explicit
+unavailable error when their native service is stopped; no engine is silently
+substituted. Windows PyTorch serving remains available.
 
 ```text
 backend/             Django, API, worker, memória, tools e persistência
 frontend/            Angular e editor visual de flows
 inference/           serviço local de inferência PyTorch
 experiments/         runners de replay numérico e workflows
+docs/figures/        measured optimization figures, SVG/PNG and derived plotting data
 scripts/dev.ps1      launcher local
 data/                banco auxiliar, uploads, usuários e profiling (ignorado)
 .logs/               locks e logs locais (ignorado)
