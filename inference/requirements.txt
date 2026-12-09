@@ -12,3 +12,4 @@ uvicorn==0.40.0
 httpx==0.28.1
 psutil==7.2.1
 nvidia-ml-py==13.590.48
+jsonschema==4.26.0

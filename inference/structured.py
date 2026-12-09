@@ -4,9 +4,39 @@ import re
 from copy import deepcopy
 from uuid import uuid4
 
+from jsonschema import validators
+from referencing import Registry
+
 
 class StructuredOutputError(ValueError):
     pass
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+DECODER = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+
+
+def validate_arguments(arguments, schema):
+    """Validate without fetching external schemas or executing any function."""
+    try:
+        json.dumps(arguments, allow_nan=False)
+        validator = validators.validator_for(schema)
+        validator.check_schema(schema)
+        validator(schema, registry=Registry()).validate(arguments)
+    except Exception as exc:
+        raise ValueError(f"Function arguments failed JSON Schema validation: {exc}") from exc
 
 
 def validate_request(messages, tools, choice):
@@ -71,7 +101,7 @@ def validate_call(call):
         raise ValueError("Function name is required.")
     args = fn.get("arguments")
     if isinstance(args, str):
-        args = json.loads(args)
+        args = DECODER.decode(args)
     if not isinstance(args, dict):
         raise ValueError("Function arguments must be a complete JSON object.")
     return fn["name"], args
@@ -117,7 +147,7 @@ def encode(target, messages, tools, choice):
             elif message.get("tool_calls"):
                 message["content"] = json.dumps({"type": "tool_calls", "content": message.get("content"),
                                                   "tool_calls": message["tool_calls"]})
-    instruction += ("Do not call any function. Produce a final answer." if choice == "none" else
+    instruction += ('Do not call any function. Return only {"type":"final","content":"your substantive answer using the actual tool results"}.' if choice == "none" else
                     "You must call " + choice["function"]["name"] + "." if isinstance(choice, dict) else
                     "You must call at least one available function." if choice == "required" else "")
     if instruction:
@@ -130,9 +160,9 @@ def encode(target, messages, tools, choice):
 
 
 def parse(text, finish, mode, tools, choice):
-    """Fail closed, including on length/stop truncation. No speculative calls."""
+    """Accept a complete fallback call envelope; discard any premature answer."""
     try:
-        if finish != "stop":
+        if finish != "stop" and not (mode == "json_envelope" and finish == "length"):
             raise ValueError(f"Structured generation ended with {finish}; no calls are executable.")
         content, calls = None, []
         if mode == "qwen_tool_call":
@@ -149,7 +179,22 @@ def parse(text, finish, mode, tools, choice):
             # Some instruct models wrap a JSON response in a single code fence.
             # Accept only a fence enclosing the entire envelope, never prose extraction.
             fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n```\s*", text, re.S)
-            envelope = json.loads(fenced.group(1) if fenced else text)
+            source = (fenced.group(1) if fenced else text).lstrip()
+            # With tools explicitly disabled, ordinary assistant text is an
+            # unambiguous final answer. Never reinterpret broken JSON or tool
+            # syntax as text, and never allow a length-limited final answer.
+            if (choice == "none" and finish == "stop" and source.strip()
+                    and not source.startswith(("{", "[", "`", "<"))
+                    and not re.search(r'"(?:tool_calls|tool_call_id)"\s*:', source)
+                    and "<tool_call" not in source and "</tool_call" not in source):
+                return {"role": "assistant", "content": source.strip()}, "stop"
+            envelope, end = DECODER.raw_decode(source)
+            # Native non-streaming servers cannot be interrupted at a parsed
+            # JSON boundary. Only a complete tool envelope may ignore its tail;
+            # final answers still require exactly one complete response.
+            is_call = isinstance(envelope, dict) and envelope.get("type") == "tool_calls"
+            if not is_call and (source[end:].strip() or finish != "stop"):
+                raise ValueError("Incomplete final answer or trailing structured output.")
             if envelope.get("type") == "final" and isinstance(envelope.get("content"), str):
                 content = envelope["content"]
             elif envelope.get("type") == "tool_calls" and isinstance(envelope.get("tool_calls"), list):
@@ -165,6 +210,8 @@ def parse(text, finish, mode, tools, choice):
                 raise ValueError("Model requested an unavailable function.")
             if isinstance(choice, dict) and name != choice["function"]["name"]:
                 raise ValueError("Model did not honor the selected function.")
+            definition = next(t["function"] for t in tools if t["function"]["name"] == name)
+            validate_arguments(args, definition.get("parameters", {}))
             normalized.append({"id": "call_" + uuid4().hex, "type": "function", "function": {
                 "name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
         if not normalized and (choice == "required" or isinstance(choice, dict)):

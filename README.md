@@ -1240,11 +1240,18 @@ counts the complete rendered token sequence, including schemas and history,
 reserving the requested completion budget. `/v1/models` exposes the custom
 service's effective context limit and tool format. Structured streaming buffers
 calls until fully parsed, with SSE heartbeats and disconnect cancellation;
-ordinary text still streams incrementally. Malformed, incomplete, length-limited,
+ordinary text still streams incrementally. Malformed, incomplete,
 and disallowed calls return `invalid_tool_output` (HTTP 502 or an SSE error),
-without executable calls. There is no automatic corrective generation.
-Function arguments must be JSON objects; caller-side execution must additionally
-validate them against the function's schema and permissions.
+without executable calls. A complete, schema-valid fallback tool-call envelope
+ends the logical response: subsequent premature answers are discarded, including
+when only that trailing answer hits the length limit. Truncated calls and final
+answers are rejected. The configured native adapter uses buffered completions,
+so it discards the tail after generation rather than interrupting the engine.
+There is no automatic corrective generation. With `tool_choice: none`, complete
+ordinary final text is accepted, but malformed JSON and embedded tool protocol
+are rejected. Function arguments are checked using JSON Schema (`jsonschema` in
+the inference environment); the demonstration caller revalidates before execution.
+Callers remain responsible for execution permissions.
 
 The gateway keeps native engines and their precision/model selections intact.
 Configure each native engine's `tool_calling` as `native` only when its server
@@ -1272,11 +1279,13 @@ The caller implements integer multiplication and returns the actual product as a
 matched tool message before requesting a final answer. Its transcript is saved to
 `data/inference/structured-demo.json`, including failures.
 
-The Step 1 attempt on the existing TensorRT-LLM Qwen2.5-3B endpoint was **blocked**:
-the model emitted a tool-call envelope followed by an invented final envelope in
-the same generation. Strict parsing rejected the extra JSON data; no function was
-executed and the four-stage real exchange did not complete. The final bounded
-attempt is preserved in `inference/structured-demo-result.json`. This is a model
-protocol-compliance limitation, separate from the previously queued application
-worker smoke test. No inference benchmarks were repeated. Steps 2 and 3 remain
-unimplemented.
+The Step 1 real exchange completed on the existing TensorRT-LLM Qwen2.5-3B
+endpoint. The model requested `multiply(17, 23)`; the caller validated the schema,
+executed multiplication, and returned `{"product": 391}` with the matching call
+ID. The model then explained that 17 boxes at 23 dollars each cost 391 dollars
+and that multiplication represents repeated addition. The actual two responses,
+matched tool result, and execution record are saved in
+`inference/structured-demo-result.json`. Earlier premature final output is handled
+by accepting only the first complete validated call envelope. The previously
+queued application worker smoke test remains a separate integration issue.
+No inference benchmarks were repeated. Steps 2 and 3 remain unimplemented.

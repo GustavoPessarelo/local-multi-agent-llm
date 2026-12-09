@@ -78,7 +78,7 @@ class GatewayTests(TestCase):
             self.assertIn('"finish_reason":"tool_calls"', response.text)
             self.assertIn('"prompt_tokens":42', response.text)
 
-    def test_adapter_admission_and_rejects_fabricated_final_after_call(self):
+    def test_adapter_admission_discards_premature_final_after_complete_call(self):
         from unittest.mock import patch
         config = self.config()
         config["engines"]["vllm"].update(tool_calling="json_envelope", context_limit=4096, tokenizers={"vllm/test": "fixture"})
@@ -96,8 +96,11 @@ class GatewayTests(TestCase):
             with TestClient(create_gateway(config, httpx.MockTransport(upstream))) as client:
                 body = {"model": "vllm/test", "messages": [{"role": "user", "content": "calculate"}], "tools": TOOLS}
                 response = client.post("/v1/chat/completions", json=body)
-                self.assertEqual(response.status_code, 502, response.text)
-                self.assertEqual(response.json()["error"]["code"], "invalid_tool_output")
+                self.assertEqual(response.status_code, 200, response.text)
+                choice = response.json()["choices"][0]
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                self.assertIsNone(choice["message"]["content"])
+                self.assertNotIn("invented", response.text)
                 self.assertEqual(client.post("/v1/chat/completions", json={**body, "max_tokens": 4096}).status_code, 400)
         with TestClient(create_gateway(self.config(), httpx.MockTransport(upstream))) as client:
             self.assertEqual(client.post("/v1/chat/completions", json=body).json()["error"]["code"], "unsupported_tools")

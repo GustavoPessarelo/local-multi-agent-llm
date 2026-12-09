@@ -8,6 +8,8 @@ from pathlib import Path
 
 import httpx
 
+from .structured import validate_arguments
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -18,7 +20,7 @@ def main():
     tools = [{"type": "function", "function": {"name": "multiply", "description": "Multiply two integers exactly.",
         "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
                        "required": ["a", "b"], "additionalProperties": False}}}]
-    messages = [{"role": "user", "content": "Use multiply to calculate the total cost of 17 boxes at 23 dollars each. After receiving the tool result, explain the total and the cost of one additional box."}]
+    messages = [{"role": "user", "content": "Use multiply(17, 23) to calculate the total cost of 17 boxes at 23 dollars each. After receiving the actual tool result, explain the total cost and what the multiplication represents."}]
     transcript = {"model": args.model, "messages": messages, "responses": []}
     try:
         with httpx.Client(timeout=120, trust_env=False) as client:
@@ -39,11 +41,16 @@ def main():
             for call in assistant["tool_calls"]:
                 assert call["function"]["name"] == "multiply"
                 values = json.loads(call["function"]["arguments"])
-                assert set(values) == {"a", "b"} and all(type(v) is int for v in values.values())
+                validate_arguments(values, tools[0]["function"]["parameters"])
+                assert values == {"a": 17, "b": 23}, values
                 result = values["a"] * values["b"]
+                transcript.setdefault("executions", []).append({"tool_call_id": call["id"],
+                    "name": "multiply", "arguments": values, "result": result, "schema_validated": True})
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"product": result})})
             final = complete("none")
             assert final["finish_reason"] == "stop" and final["message"]["content"]
+            assert "391" in final["message"]["content"], final
+            assert not final["message"].get("tool_calls") and '"tool_calls"' not in final["message"]["content"], final
             messages.append(final["message"])
             transcript["status"] = "completed"
             print(json.dumps(transcript, indent=2, ensure_ascii=False))

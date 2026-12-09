@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from .backend import GenerationResult
 from .server import create_app
-from .structured import StructuredOutputError, parse, validate_request
+from .structured import StructuredOutputError, parse, validate_arguments, validate_request
 from .test_server import Backend
 
 
@@ -16,6 +16,44 @@ ENVELOPE = json.dumps({"type": "tool_calls", "tool_calls": [
 
 
 class StructuredTests(TestCase):
+    def test_complete_fallback_calls_discard_tail_but_never_repair_invalid_calls(self):
+        for tail in ['', '>{"type":"final","content":"premature"}', ' incomplete answer']:
+            for finish in ("stop", "length"):
+                message, reason = parse(ENVELOPE + tail, finish, "json_envelope", TOOLS, "auto")
+                self.assertEqual(reason, "tool_calls")
+                self.assertEqual(len(message["tool_calls"]), 2)
+                self.assertIsNone(message["content"])
+        invalid = [
+            '{"type":"tool_calls","tool_calls":[{"name":"multiply","arguments":{"a":"3"}}]}',
+            '{"type":"tool_calls","tool_calls":[{"name":"multiply","arguments":{}}]}',
+            '{"type":"tool_calls","tool_calls":[{"name":"multiply","arguments":{"a":3,"a":4}}]}',
+            ENVELOPE[:-1],
+        ]
+        for text in invalid:
+            with self.assertRaises(StructuredOutputError):
+                parse(text + ENVELOPE, "stop", "json_envelope", TOOLS, "auto")
+        with self.assertRaises(StructuredOutputError):
+            parse('{"type":"final","content":"answer"}' + ENVELOPE, "stop", "json_envelope", TOOLS, "auto")
+
+    def test_execution_schema_rejects_wrong_types_missing_and_extra_arguments(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                  "required": ["a", "b"], "additionalProperties": False}
+        validate_arguments({"a": 17, "b": 23}, schema)
+        for arguments in [{"a": True, "b": 23}, {"a": "17", "b": 23}, {"a": 17}, {"a": 17, "b": 23, "extra": 1}]:
+            with self.assertRaises(ValueError):
+                validate_arguments(arguments, schema)
+
+    def test_final_text_only_when_tools_disabled_and_generation_complete(self):
+        message, reason = parse("The actual product is 391.", "stop", "json_envelope", TOOLS, "none")
+        self.assertEqual(message["content"], "The actual product is 391.")
+        self.assertEqual(reason, "stop")
+        for text, finish, choice in [('The product is 391.', 'length', 'none'),
+                                     ('The product is 391.', 'stop', 'auto'),
+                                     ('The product is 391. {"type":"tool_calls","tool_calls":[]}', 'stop', 'none'),
+                                     ('{"type":"tool_calls",', 'stop', 'none')]:
+            with self.assertRaises(StructuredOutputError):
+                parse(text, finish, "json_envelope", TOOLS, choice)
+
     def test_multiple_calls_pairing_and_choice(self):
         message, finish = parse(ENVELOPE, "stop", "json_envelope", TOOLS, "auto")
         self.assertEqual(finish, "tool_calls")
@@ -34,7 +72,7 @@ class StructuredTests(TestCase):
             parse(ENVELOPE, "stop", "json_envelope", TOOLS, "none")
 
     def test_malformed_truncated_and_native_calls(self):
-        for text, finish in [(ENVELOPE, "length"), (ENVELOPE[:-1], "stop"), ('{"type":"tool_calls","tool_calls":[]}', "stop")]:
+        for text, finish in [(ENVELOPE[:-1], "length"), (ENVELOPE[:-1], "stop"), ('{"type":"tool_calls","tool_calls":[]}', "stop")]:
             with self.assertRaises(StructuredOutputError):
                 parse(text, finish, "json_envelope", TOOLS, "auto")
         for text in ['<tool_call', '<tool_call>{"name":"multiply","arguments":{}}', '<tool_call>{bad}</tool_call>']:
