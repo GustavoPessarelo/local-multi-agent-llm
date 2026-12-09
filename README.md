@@ -23,7 +23,7 @@ The application retains its OpenAI-compatible API and per-agent model selection.
 | 5 | Reachable-successor model prediction, cost-aware residency, early DELEGATE prefetch and cancellation | Deterministic, branching, repeated and wrong-route traces; offline oracle reference |
 | 6 | Persistent token-prefix KV reuse, pooling, CPU/GPU placement, cost-aware eviction and joint admission | Matched 2K workloads plus separate 2K–32K capacity experiments |
 | 7 | Packed INT8/INT4/NF4, per-module mixed precision and calibrated request-boundary adaptive selection | Static variants measured; adaptive end-to-end validation remains unfinished |
-| 8 | OpenAI gateway, backend-qualified model IDs, isolated native-engine launchers | Windows PyTorch and WSL2 vLLM 3B BF16 measured; TensorRT-LLM pending execution validation |
+| 8 | OpenAI gateway, backend-qualified model IDs, isolated native-engine launchers | Windows PyTorch and WSL2 vLLM 3B/7B BF16 measured; TensorRT-LLM pending execution validation |
 
 ### Main measured results
 
@@ -65,6 +65,42 @@ sums process trees, potentially double-counting shared pages. OS memory
 accounting and runtime versions differ. No cold-load peak or TensorRT-LLM
 performance number is inferred. Raw sources are `data/inference/step8/` files
 `pytorch-3b.json` and `vllm-3b-bf16.json`.
+
+### Additional bounded vLLM runs
+
+The remaining runs reused `~/venvs/vllm` and the original local checkpoints,
+without dependency installation, with only one GPU engine running at a time.
+Each uses the existing runner: one excluded warmup, two serial 32-token
+requests and one batch of three concurrent requests, context 2048, seed 42,
+temperature 0. These are small descriptive comparisons.
+
+| Configuration | TTFT (ms) | TPOT (ms) | Serial tokens/s | Request latency (s) | Peak device VRAM / process-tree RAM (GiB) | Concurrency-3 tokens/s |
+|---|---:|---:|---:|---:|---:|---:|
+| PyTorch 7B / Windows | 914.78 | 802.14 | 1.20 | 26.561 | 10.82 / 20.54 | 1.23 |
+| vLLM 7B / WSL2, native CPU offload | 2227.96 | 1080.51 | 0.90 | 35.724 | 10.60 / 13.95 | 2.55 |
+
+The 7B vLLM run uses BF16, eager execution, `--cpu-offload-gb 10`, native
+UVA offloading, `--gpu-memory-utilization 0.67` and `--max-num-seqs 3`.
+Its saved file is `data/inference/step8/vllm-7b-bf16-offload.json`.
+Serial throughput is lower than the Windows PyTorch reference, while native
+batching improves concurrent throughput. OS, memory placement and offload
+mechanisms differ; this is not an isolated kernel/offload implementation test.
+Warmup/model-load times are excluded. Memory uses the same sampled scopes
+described above, with shared-page double-counting possible in process-tree RSS.
+
+The single 3B CUDA Graphs attempt did not produce a completed benchmark within
+the brief attempt limit. Its limitation and startup log are retained under
+`data/inference/step8/`; no CUDA Graphs performance number is inferred.
+
+The bounded application check reported a limitation; see
+`data/inference/step8/vllm-application-check.json`.
+
+TensorRT-LLM remains pending execution validation. No additional configurations
+or eager reruns were used. Regenerate only the affected figures with:
+
+```powershell
+python experiments/plot_inference.py --figures 8 10
+```
 
 ![PyTorch and vLLM configuration comparison](docs/figures/08_pytorch_vllm.png)
 

@@ -917,6 +917,65 @@
       "memory_sampling_ms": 20,
       "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
       "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    },
+    "vllm-7b-bf16-offload": {
+      "backend": "vllm",
+      "model": "Qwen2.5-7B-Instruct",
+      "configuration": "BF16, WSL2, eager, context 2048, max sequences 3, GPU utilization 0.67, CPU offload 10 GB, native UVA",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 2373.4184239983733,
+          "tpot_ms": 1076.3362753226124,
+          "tokens_per_second": 0.895351847319776,
+          "elapsed_seconds": 35.740139583998825
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 2082.4979429999075,
+          "tpot_ms": 1084.6837091290406,
+          "tokens_per_second": 0.8961592469139084,
+          "elapsed_seconds": 35.7079393089989
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 2074.9678360007238,
+          "tpot_ms": 1149.1533111612596,
+          "tokens_per_second": 0.8488293720930891,
+          "elapsed_seconds": 37.698978207001346
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 3069.8412230012764,
+          "tpot_ms": 1117.1197397419628,
+          "tokens_per_second": 0.8487888893043956,
+          "elapsed_seconds": 37.70077625100021
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 3069.9012959994434,
+          "tpot_ms": 1117.1218595807131,
+          "tokens_per_second": 0.8487888786553743,
+          "elapsed_seconds": 37.7007767239993
+        }
+      ],
+      "ttft_ms": 2227.9581834991404,
+      "tpot_ms": 1080.5099922258264,
+      "tokens_per_second": 0.8957555471168421,
+      "end_to_end_seconds": 35.724039446498864,
+      "concurrent_tokens_per_second": 2.546340611415223,
+      "peak_process_tree_rss_bytes": 14982537216,
+      "peak_device_used_bytes": 11385581568,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
     }
   },
   "cuda_timelines": {
@@ -931,6 +990,14 @@
     "adaptive": {
       "h2d_copy_ms": 6181.644778320312,
       "actual_h2d_kernel_overlap_ms": 206.136658203125
+    }
+  },
+  "engine_limitations": {
+    "vllm-3b-bf16-cudagraphs-limitation": {
+      "status": "startup_timeout",
+      "configuration": "BF16; context 2048; GPU utilization .67; max sequences 3; compilation mode 0; FULL_DECODE_ONLY CUDA Graphs",
+      "reason": "Not ready within the single 105-second readiness attempt; user requested completion within four minutes. Checkpoint still loading; graph execution was not reached. No retry.",
+      "log": "data/inference/step8/vllm-3b-bf16-cudagraphs-server.log"
     }
   },
   "residency_step3": {
@@ -1184,6 +1251,8 @@
       "step8/pytorch-3b.json": "53ab2d3e976c22fb731f783836def03b07ff0c918496719f477180ab422f3f5b",
       "step8/pytorch-7b.json": "f15dbeeceedcc403638c82b8825067dd1084a886ba39d8917bb88e70464b9c9b",
       "step8/vllm-3b-bf16.json": "673dec357fe9e78f06456ae4da832829b87ff6ab983fd2219ea5e4bec8eaf83f",
+      "step8/vllm-7b-bf16-offload.json": "0f673cb31dea06037137bf669464ff65764f862dbb464618e5d5e844a3560026",
+      "step8/vllm-3b-bf16-cudagraphs-limitation.json": "12110ef744ef85d908d9ec9662bf3726dc6bb4935dc2d5ec570cb6fcab183a2a",
       "multi-step3-final/on-demand-access.jsonl": "64a285aff52f8632b236421486015ea8487b3bbe90431f6adebfb949380ed656",
       "multi-step3-final/lru-access.jsonl": "f3c3f2c9f3dfa90b28990e4d69e9ca5aa8090515ff340cbaeef758739739bc59",
       "multi-step3-final/lfu-access.jsonl": "c9ec7b827919cec9f0b0e03557f194db2fc610cebe8357f0108ad82c32ae3ef5",

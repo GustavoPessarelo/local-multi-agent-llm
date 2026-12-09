@@ -135,6 +135,12 @@ def extract(root):
         d["kv"][str(context)] = item
     for name in ["pytorch-3b", "pytorch-7b", "vllm-3b-bf16"]:
         d["engines"][name] = a.read(f"step8/{name}.json")
+    for name in ["vllm-7b-bf16-offload", "vllm-3b-bf16-cudagraphs"]:
+        if (root / f"step8/{name}.json").is_file():
+            d["engines"][name] = a.read(f"step8/{name}.json")
+    d["engine_limitations"] = {}
+    for path in sorted((root / "step8").glob("vllm-*-limitation.json")):
+        d["engine_limitations"][path.stem] = a.read(path.relative_to(root).as_posix())
     d["residency_step3"] = {}
     for policy in ["on-demand", "lru", "lfu", "cost"]:
         rows = a.read(f"multi-step3-final/{policy}-access.jsonl")
@@ -193,7 +199,12 @@ def wilson(successes, n):
     return center-half, center+half
 
 
-def plot(d, output):
+def plot(d, output, selected=None):
+    def export(fig, name, output):
+        if selected is None or int(name[:2]) in selected:
+            save(fig, name, output)
+        else:
+            plt.close(fig)
     q = d["quantization"]
     fig, axes = canvas("Packed weight memory", "Step 7 • Same source checkpoints; BF16 activations/KV; actual tensor payload incl. scales/metadata.\n"
         "Embeddings/norms remain BF16. Weight footprint is not peak VRAM. 7B placement budget: 5 GiB; shared GPU: 8 GiB.", 2)
@@ -203,7 +214,7 @@ def plot(d, output):
         ax.set_title(model.split("/")[-1]); ax.set_ylabel("Weight payload (GiB)")
     axes[1].text(.97, .95, "NF4: all weights GPU-resident\nINT4 / mixed: 4 streamed layers",
                  transform=axes[1].transAxes, ha="right", va="top", fontsize=9)
-    save(fig, "01_quantization_memory", output)
+    export(fig, "01_quantization_memory", output)
 
     fig, axes = canvas("Quantization and decode latency", "Step 7 • Matched 12-request replay × 2; 8 generated tokens/request; warm CPU weights.\n"
         "Bars: mean TPOT within each model, then mean across runs. Dots: run means. Log scale; lower is better.", 2)
@@ -213,7 +224,7 @@ def plot(d, output):
         for i, m in enumerate(MODES):
             ax.scatter([i-.04, i+.04], q[m]["models"][model]["tpot_ms"], color="black", s=16, zorder=3)
         ax.set_title(model.split("/")[-1]); ax.set_ylabel("Time per output token (ms, log scale)")
-    save(fig, "02_quantization_decode", output)
+    export(fig, "02_quantization_decode", output)
 
     fig, (ax,) = canvas("Quantization and multi-agent workflow latency", "Step 7 • Same first 12 seeded workflow fixtures; 3B triage/writing, 7B specialists; temperature 0.2.\n"
         "BF16 excluded: infrastructure failures invalidate its baseline. Labels show functional successes, not completion status.")
@@ -225,7 +236,7 @@ def plot(d, output):
     for i,m in enumerate(modes):
         ax.text(i, values[i]*.5, f'{q[m]["workflow"]["successes"]}/12 correct', ha="center", fontsize=10,
                 bbox={"facecolor":"white", "alpha":.9, "edgecolor":"none", "pad":3})
-    save(fig, "03_quantization_workflow", output)
+    export(fig, "03_quantization_workflow", output)
 
     stages = list(d["cuda"])
     names = ["Sync", "Pinned", "Async", "Double", "Packed", "Adaptive", "Deeper"]
@@ -236,7 +247,7 @@ def plot(d, output):
         vals = [d["cuda"][s][key] / (1000 if key.endswith("ms") else 1) for s in stages]
         bars(ax, vals, names, [COLORS[i%5] for i in range(7)])
         ax.tick_params(axis="x", rotation=30); ax.set_ylabel(ylabel)
-    save(fig, "04_cuda_transfers", output)
+    export(fig, "04_cuda_transfers", output)
 
     fig, axes = canvas("Persistent KV reuse across context lengths", "Step 6 capacity experiment • Qwen2.5-3B BF16, second request in each run; 8 GiB shared GPU.\n"
         "Separate capacity setup: cuDNN SDPA, cudaMallocAsync, 2 GiB host KV sublimit; one paired sample/context.\n"
@@ -250,7 +261,7 @@ def plot(d, output):
     vals = [100*d["kv"][str(c)]["joint"]["reused_tokens"]/d["kv"][str(c)]["joint"]["prompt_tokens"] for c in contexts]
     bars(axes[1], vals, ["2K", "8K", "16K", "32K"], [COLORS[4]]*4, ".2f")
     axes[1].set_ylim(0, 112); axes[1].set_ylabel("Prompt tokens reused (%)"); axes[1].set_xlabel("Context capacity (tokens)")
-    save(fig, "05_kv_reuse", output)
+    export(fig, "05_kv_reuse", output)
 
     cases = ["chain", "branch", "repeat", "wrong"]
     fig, axes = canvas("Model residency and graph-aware scheduling", "Step 5 • Matched BF16 traces: 12 / 12 / 11 / 6 requests, respectively × 2 runs; 8 GiB GPU / 32 GiB host; lower is better.\n"
@@ -267,7 +278,7 @@ def plot(d, output):
         for (i,j), v in np.ndenumerate(matrix):
             ax.text(j, i, f"{v:.1f}", ha="center", va="center", color="white" if v < (matrix.min()+matrix.max())/2 else "black", fontsize=9)
         fig.colorbar(image, ax=ax, fraction=.04, pad=.03)
-    save(fig, "06_residency_graph", output)
+    export(fig, "06_residency_graph", output)
 
     fig, axes = canvas("Quality–performance trade-off: held-out pilot", "Step 7 • 32 held-out direct tasks/model across routing, reasoning, coding and final-answer formatting.\n"
         "Descriptive Wilson 95% intervals; strict validators, small sample. Not application workflow quality or evidence of non-inferiority.", 2)
@@ -280,27 +291,37 @@ def plot(d, output):
         ax.set_title(model.split("/")[-1]); ax.set_xscale("log"); ax.set_ylim(20,85); ax.grid()
         ax.set_xlabel("Mean task latency (ms, log scale)"); ax.set_ylabel("Functional success (%)")
     axes[1].legend(ncol=3, loc="upper right", fontsize=8)
-    save(fig, "07_quality_performance", output)
+    export(fig, "07_quality_performance", output)
 
-    engines = [d["engines"]["pytorch-3b"], d["engines"]["vllm-3b-bf16"]]
-    engine_labels = ["PyTorch\nWindows", "vLLM\nWSL2"]
-    fig, axes = canvas("Qwen2.5-3B BF16: PyTorch vs. vLLM", "Step 8 • RTX 5070, context 2048; two warm serial 32-token requests, temperature 0, seed 42.\n"
-        "Cross-OS/runtime comparison, not an engine-only effect. Client text-stream timing; peak device usage includes display.", 4, width=16)
-    fig.subplots_adjust(wspace=.5)
-    x = np.arange(2); width=.33
-    for offset,key,label,color in [(-width/2,"ttft_ms","TTFT",COLORS[1]),(width/2,"tpot_ms","TPOT",COLORS[4])]:
-        b=axes[0].bar(x+offset,[r[key] for r in engines],width,label=label,color=color)
-        axes[0].bar_label(b, fmt="%.1f", padding=3,fontsize=8)
-    axes[0].set_xticks(x,engine_labels); axes[0].set_ylabel("Latency (ms)"); axes[0].set_ylim(0,130); axes[0].legend(); axes[0].grid(axis="y")
-    bars(axes[1], [r["end_to_end_seconds"] for r in engines], engine_labels, [COLORS[1],COLORS[4]])
-    axes[1].set_ylabel("End-to-end request latency (s)")
-    bars(axes[2], [r["tokens_per_second"] for r in engines], engine_labels, [COLORS[1],COLORS[4]])
-    axes[2].set_ylabel("Serial generation throughput (tokens/s)")
-    for offset,key,label,color in [(-width/2,"peak_device_used_bytes","Device VRAM",COLORS[1]),(width/2,"peak_process_tree_rss_bytes","Process-tree RAM",COLORS[4])]:
-        b=axes[3].bar(x+offset,[r[key]/GIB for r in engines],width,label=label,color=color)
-        axes[3].bar_label(b,fmt="%.2f",padding=3,fontsize=8)
-    axes[3].set_xticks(x,engine_labels); axes[3].set_ylabel("Warm workload peak (GiB)"); axes[3].set_ylim(0,15); axes[3].legend(fontsize=8); axes[3].grid(axis="y")
-    save(fig, "08_pytorch_vllm", output)
+    groups = [("3B", [d["engines"]["pytorch-3b"], d["engines"]["vllm-3b-bf16"]],
+               ["PyTorch\nWindows", "vLLM eager\nWSL2"])]
+    if "vllm-3b-bf16-cudagraphs" in d["engines"]:
+        groups[0][1].append(d["engines"]["vllm-3b-bf16-cudagraphs"])
+        groups[0][2].append("vLLM graphs\nWSL2")
+    if "vllm-7b-bf16-offload" in d["engines"]:
+        groups.append(("7B · CPU weight offload", [d["engines"]["pytorch-7b"], d["engines"]["vllm-7b-bf16-offload"]],
+                       ["PyTorch\nWindows", "vLLM eager\nWSL2"]))
+    fig, panels = plt.subplots(len(groups), 4, figsize=(16, 5.6 if len(groups)==1 else 9), squeeze=False)
+    fig.suptitle("Qwen2.5 BF16: PyTorch and vLLM configurations", x=.075, ha="left", fontsize=16, fontweight="bold", y=.97)
+    fig.subplots_adjust(left=.075,right=.97,bottom=.20 if len(groups)==1 else .15,top=.81 if len(groups)==1 else .86,wspace=.5,hspace=.6)
+    fig.text(.075,.025,"Step 8 • RTX 5070; context 2048; two warm serial 32-token requests/configuration; engines run separately.\n"
+        "Windows vs WSL2/runtime differences remain. CPU-offload mechanisms/placement differ; eager run flags are incompletely recorded.\n"
+        "Client-stream timing, not CUDA-event timing. Peak device usage includes display; summed RSS can double-count shared pages.", fontsize=8,color="#475569")
+    for (title, engines, labels), axes in zip(groups,panels):
+        x=np.arange(len(engines)); width=.33; colors=[COLORS[1],COLORS[4],COLORS[2]][:len(engines)]
+        for offset,key,label,color in [(-width/2,"ttft_ms","TTFT",COLORS[1]),(width/2,"tpot_ms","TPOT",COLORS[4])]:
+            b=axes[0].bar(x+offset,[r[key] for r in engines],width,label=label,color=color)
+            axes[0].bar_label(b,fmt="%.1f",padding=3,fontsize=8)
+        axes[0].set_xticks(x,labels);axes[0].set_ylim(0,max(r[k] for r in engines for k in ["ttft_ms","tpot_ms"])*1.4)
+        axes[0].set_ylabel("Latency (ms)");axes[0].legend(fontsize=8);axes[0].grid(axis="y");axes[0].set_title(title)
+        bars(axes[1],[r["end_to_end_seconds"] for r in engines],labels,colors);axes[1].set_ylabel("End-to-end request latency (s)")
+        bars(axes[2],[r["tokens_per_second"] for r in engines],labels,colors);axes[2].set_ylabel("Serial generation throughput (tokens/s)")
+        for offset,key,label,color in [(-width/2,"peak_device_used_bytes","Device VRAM",COLORS[1]),(width/2,"peak_process_tree_rss_bytes","Process-tree RAM",COLORS[4])]:
+            b=axes[3].bar(x+offset,[r[key]/GIB for r in engines],width,label=label,color=color)
+            axes[3].bar_label(b,fmt="%.2f",padding=3,fontsize=8)
+        axes[3].set_xticks(x,labels);axes[3].set_ylim(0,max(r[k]/GIB for r in engines for k in ["peak_device_used_bytes","peak_process_tree_rss_bytes"])*1.4)
+        axes[3].set_ylabel("Warm workload peak (GiB)");axes[3].legend(fontsize=8);axes[3].grid(axis="y")
+    export(fig, "08_pytorch_vllm", output)
 
     step2=d["offload_step2"]; residency=d["residency_step3"]
     normalized = [
@@ -318,19 +339,25 @@ def plot(d, output):
     ax.set_yticks(range(len(values)),[s for s,_ in normalized],fontsize=9); ax.invert_yaxis()
     ax.bar_label(b,labels=[f"{v:.2f}×" for v in values],padding=5); ax.axvline(1,color="#D55E00",linestyle="--",linewidth=1.3)
     ax.set_xlim(0,max(values)*1.18); ax.set_xlabel("Baseline latency / variant latency (×; higher is faster)"); ax.grid(axis="x")
-    save(fig, "09_normalized_speedups", output)
+    export(fig, "09_normalized_speedups", output)
 
-    fig, axes = canvas("Concurrent inference throughput", "Step 8 • Same 3B BF16 workload, 32 output tokens/request; serial n=2 and concurrency=3 (one batch).\n"
-        "Windows PyTorch serializes generation; WSL2 vLLM uses native batching. Cross-OS configuration comparison; small sample.", 2)
-    for offset,key,label,color in [(-width/2,"tokens_per_second","Serial",COLORS[1]),(width/2,"concurrent_tokens_per_second","Concurrency 3",COLORS[4])]:
-        b=axes[0].bar(x+offset,[r[key] for r in engines],width,label=label,color=color)
-        axes[0].bar_label(b,fmt="%.2f",padding=3,fontsize=9)
-    axes[0].set_xticks(x,engine_labels); axes[0].set_ylabel("Aggregate throughput (tokens/s)"); axes[0].set_ylim(0,100); axes[0].legend(); axes[0].grid(axis="y")
-    for i,r in enumerate(engines):
-        ttft=[v["ttft_ms"] for v in r["concurrent_requests"]]
-        axes[1].scatter([i-.07,i,i+.07],ttft,color=[COLORS[1],COLORS[4]][i],s=45)
-    axes[1].set_xticks(x,engine_labels); axes[1].set_ylabel("Concurrent request TTFT (ms; each dot = request)"); axes[1].set_yscale("log"); axes[1].grid(axis="y")
-    save(fig, "10_concurrent_throughput", output)
+    fig, panels=plt.subplots(len(groups),2,figsize=(12,5.6 if len(groups)==1 else 9),squeeze=False)
+    fig.suptitle("Concurrent inference throughput",x=.09,ha="left",fontsize=16,fontweight="bold",y=.97)
+    fig.subplots_adjust(left=.09,right=.97,bottom=.20 if len(groups)==1 else .15,top=.80 if len(groups)==1 else .86,wspace=.3,hspace=.6)
+    fig.text(.09,.025,"Step 8 • BF16; 32 output tokens/request; serial n=2 and concurrency=3 (one batch); engines run separately.\n"
+        "Windows PyTorch serializes generation; WSL2 vLLM uses native batching. OS/runtime, offload and graph configurations differ.\n"
+        "Small descriptive sample; CUDA Graphs timings are compared with the saved eager run, not a new matched eager rerun.",fontsize=8,color="#475569")
+    for (title,engines,labels),axes in zip(groups,panels):
+        x=np.arange(len(engines));width=.33
+        for offset,key,label,color in [(-width/2,"tokens_per_second","Serial",COLORS[1]),(width/2,"concurrent_tokens_per_second","Concurrency 3",COLORS[4])]:
+            b=axes[0].bar(x+offset,[r[key] for r in engines],width,label=label,color=color)
+            axes[0].bar_label(b,fmt="%.2f",padding=3,fontsize=9)
+        axes[0].set_xticks(x,labels);axes[0].set_ylim(0,max(r[k] for r in engines for k in ["tokens_per_second","concurrent_tokens_per_second"])*1.4)
+        axes[0].set_title(title);axes[0].set_ylabel("Aggregate throughput (tokens/s)");axes[0].legend();axes[0].grid(axis="y")
+        for i,r in enumerate(engines):
+            axes[1].scatter([i-.07,i,i+.07],[v["ttft_ms"] for v in r["concurrent_requests"]],color=[COLORS[1],COLORS[4],COLORS[2]][i],s=45)
+        axes[1].set_xticks(x,labels);axes[1].set_ylabel("Concurrent request TTFT (ms; each dot = request)");axes[1].set_yscale("log");axes[1].grid(axis="y")
+    export(fig, "10_concurrent_throughput", output)
 
 
 def main():
@@ -338,14 +365,15 @@ def main():
     parser.add_argument("--artifact-root", type=Path, default=Path("data/inference"))
     parser.add_argument("--output", type=Path, default=Path("docs/figures"))
     parser.add_argument("--snapshot", type=Path, help="Render committed derived values without raw artifacts")
+    parser.add_argument("--figures", type=int, nargs="+", choices=range(1,11), help="Only replace selected figure numbers")
     args = parser.parse_args()
     data = json.loads(args.snapshot.read_text(encoding="utf-8")) if args.snapshot else extract(args.artifact_root)
     args.output.mkdir(parents=True, exist_ok=True)
     if not args.snapshot:
         (args.output / "measurements.json").write_text(json.dumps(data, indent=2, ensure_ascii=False)+"\n", encoding="utf-8")
     style()
-    plot(data, args.output)
-    print(f"Rendered 10 figures as 300-DPI PNG + SVG in {args.output}")
+    plot(data, args.output, set(args.figures) if args.figures else None)
+    print(f"Rendered {len(set(args.figures)) if args.figures else 10} figures as 300-DPI PNG + SVG in {args.output}")
 
 
 if __name__ == "__main__":
