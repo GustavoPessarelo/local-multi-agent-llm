@@ -150,7 +150,7 @@ input:focus, textarea:focus, select:focus { border-color: #416a5a; box-shadow: 0
 .run-timeline .open-trace { margin-left: auto; border: 1px solid #2d4f42; color: #9fd2bc; background: #102019; }
 
 .trace-backdrop { position: fixed; z-index: 40; inset: 0; background: rgba(3, 6, 8, .56); backdrop-filter: blur(2px); }
-.trace-drawer { position: fixed; z-index: 41; top: 0; right: 0; bottom: 0; display: flex; width: min(520px, 94vw); flex-direction: column; border-left: 1px solid #30483f; color: var(--text); background: #0d1318; box-shadow: -28px 0 80px rgba(0, 0, 0, .5); animation: trace-in .18s ease-out; }
+.trace-drawer { position: fixed; z-index: 41; top: 0; right: 0; bottom: 0; display: flex; width: min(520px, 94vw); flex-direction: column; border-left: 1px solid #30483f; color: var(--text); background: #0d1318; box-shadow: -28px 0 80px rgba(0, 0, 0, .5); animation: none; }
 @keyframes trace-in { from { transform: translateX(35px); opacity: .45; } }
 .trace-header { display: flex; align-items: center; justify-content: space-between; padding: 19px 20px 15px; border-bottom: 1px solid var(--line); background: #101820; }
 .trace-header small { color: var(--accent); font-size: 8px; font-weight: 800; letter-spacing: .16em; }
@@ -219,7 +219,11 @@ input:focus, textarea:focus, select:focus { border-color: #416a5a; box-shadow: 0
 .canvas-wrap { position: relative; min-height: 0; flex: 1; overflow: auto; background-color: #0b0f13; background-image: radial-gradient(#26323b 1px, transparent 1px); background-size: 20px 20px; }
 .canvas { position: relative; width: 1500px; height: 900px; }
 .edges { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.edges line { stroke: #4d7164; stroke-width: 1.7; stroke-dasharray: 5 4; }
+.edges .edge-visible { stroke: #4d7164; stroke-width: 1.7; stroke-dasharray: 5 4; pointer-events: none; }
+.edges .edge-hit { stroke: transparent; stroke-width: 18; pointer-events: stroke; cursor: pointer; }
+.edges .edge.selected .edge-visible, .edges .edge:focus .edge-visible { stroke: var(--accent); stroke-width: 3; stroke-dasharray: none; }
+.edges .edge { outline: none; }
+.edges #arrow-selected path { fill: var(--accent); }
 .edges marker path { fill: #6fa58f; }
 .agent-node { position: absolute; z-index: 1; width: 220px; min-height: 110px; overflow: hidden; border: 1px solid #2c3b46; border-radius: 12px; color: #c9d5df; background: rgba(20, 28, 35, .96); box-shadow: 0 12px 35px rgba(0,0,0,.28); cursor: grab; user-select: none; }
 .agent-node:hover, .agent-node.selected { border-color: #4d7767; box-shadow: 0 0 0 2px rgba(120,231,181,.05), 0 15px 38px rgba(0,0,0,.32); }
@@ -385,3 +389,14 @@ input:focus, textarea:focus, select:focus { border-color: #416a5a; box-shadow: 0
   .canvas-wrap { min-height: 280px; height: 280px; flex: none; }
   .inspector { position: static; width: auto; flex: none; max-height: none; overflow: visible; }
 }
+
+.agent-node { touch-action: none; }
+.agent-node.is-dragging { z-index: 3; cursor: grabbing; will-change: left, top; }
+.canvas.dragging, .canvas.dragging * { cursor: grabbing; }
+.edge-toolbar-host { position: sticky; z-index: 4; top: 0; left: 0; height: 0; }
+.edge-selection { position: absolute; z-index: 4; top: 10px; left: 10px; display: flex; align-items: center; gap: 10px; width: fit-content; max-width: calc(100% - 20px); margin: 0; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 8px; background: #12241d; font-size: 11px; }
+.edge-selection button { border: 1px solid #a15e67; border-radius: 6px; padding: 5px 8px; background: #321c22; color: #ffc2c8; cursor: pointer; }
+.edge-selection small { color: #96ac9f; }
+.layout-status { display: flex; gap: 10px; align-items: center; padding: 5px 12px; font-size: 10px; color: #9cb5a6; }
+.layout-status button { border: 0; background: transparent; color: var(--accent); cursor: pointer; }
+.flow-loading { position: absolute; z-index: 4; top: 10px; left: 10px; padding: 8px; background: #15241d; color: var(--accent); border-radius: 6px; font-size: 11px; }

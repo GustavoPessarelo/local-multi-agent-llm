@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, HostListener, NgZone, OnDestroy, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ExecutionTreeComponent } from './execution-tree.component';
 import { MarkdownPipe } from './markdown.pipe';
@@ -14,6 +14,7 @@ type ConfigTab = 'memory' | 'tools' | 'resources';
 type Approval = { id: number; tool: string; arguments: Record<string, unknown>; created: boolean; chatRunId?: number };
 type DeleteTarget = { type: 'conversation' | 'project'; id: number; name: string };
 type TraceFilter = 'all' | 'agents' | 'tools' | 'errors';
+type NodePosition = {id: string; x: number; y: number};
 
 @Component({
   selector: 'lap-root', standalone: true, imports: [CommonModule, FormsModule, ExecutionTreeComponent, MarkdownPipe],
@@ -47,6 +48,11 @@ export class AppComponent implements OnInit, OnDestroy {
   selectedChatFlowId: number | null = null;
   graph: FlowGraph = {rootId: '', nodes: [], edges: []};
   selectedNode: FlowNode | null = null;
+  selectedEdgeId: string | null = null;
+  draggingNodeId: string | null = null;
+  flowLoading = false;
+  layoutStatus = '';
+  layoutError = false;
   connectingFromId = '';
   currentRun: ChatRun | null = null;
   runEvents: RunEvent[] = [];
@@ -79,8 +85,17 @@ export class AppComponent implements OnInit, OnDestroy {
   memoryBusy = false;
   private projectLoadToken = 0;
   private streamController?: AbortController;
+  private traceLoadToken = 0;
+  private flowLoadToken = 0;
+  private stopDrag?: (cancelled: boolean) => void;
+  private draggedClickId: string | null = null;
+  private layoutTimer?: ReturnType<typeof setTimeout>;
+  private pendingPositions = new Map<number, Map<string, NodePosition>>();
+  private localPositions = new Map<number, Map<string, NodePosition>>();
+  private persistenceTask: Promise<void> = Promise.resolve();
+  private destroyed = false;
 
-  constructor(private readonly api: ApiService, private readonly changeDetector: ChangeDetectorRef) {}
+  constructor(private readonly api: ApiService, private readonly changeDetector: ChangeDetectorRef, private readonly zone: NgZone) {}
 
   async ngOnInit() {
     try {
@@ -92,11 +107,16 @@ export class AppComponent implements OnInit, OnDestroy {
     finally { this.authChecked = true; this.render(); }
   }
 
-  ngOnDestroy() { this.streamController?.abort(); }
+  ngOnDestroy() {
+    this.destroyed = true;
+    this.stopDrag?.(true);
+    this.streamController?.abort();
+    void this.flushPositions();
+  }
 
   refresh() { this.render(); }
   toggleSidebar() { this.sidebarOpen = !this.sidebarOpen; this.render(); }
-  navigate(page: Page) { this.page = page; this.sidebarOpen = false; this.render(); }
+  navigate(page: Page) { this.stopDrag?.(true); this.page = page; this.sidebarOpen = false; this.render(); }
   setConfigTab(tab: ConfigTab) { this.configTab = tab; this.render(); }
 
   async login() {
@@ -425,22 +445,28 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async openTrace(runId: number, eventId: number | null = null) {
+    const token = ++this.traceLoadToken;
     this.traceOpen = true;
-    this.traceLoading = true;
+    this.traceRun = this.currentRun?.id === runId ? this.currentRun : null;
+    this.traceLoading = !this.traceRun;
     this.selectedTraceEventId = eventId;
     this.traceFilter = 'all';
     this.traceQuery = '';
     this.render();
     try {
-      this.traceRun = (await this.api.chatRun(runId)).run;
-    } catch (error) { this.fail(error); }
-    finally { this.traceLoading = false; this.render(); }
+      const result = await this.api.chatRun(runId);
+      if (token === this.traceLoadToken) this.traceRun = result.run;
+    } catch (error) { if (token === this.traceLoadToken) this.fail(error); }
+    finally { if (token === this.traceLoadToken) { this.traceLoading = false; this.render(); } }
   }
 
   closeTrace() {
+    ++this.traceLoadToken;
     this.traceOpen = false;
+    this.traceLoading = false;
     this.traceRun = null;
     this.selectedTraceEventId = null;
+    this.render();
   }
 
   setTraceFilter(filter: TraceFilter) { this.traceFilter = filter; this.render(); }
@@ -580,7 +606,8 @@ export class AppComponent implements OnInit, OnDestroy {
     try {
       const graph = JSON.parse(await file.text()) as FlowGraph;
       if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !graph.rootId) throw new Error('JSON de playbook inválido.');
-      this.graph = this.copyGraph(graph); this.selectedNode = this.graph.nodes[0] ?? null;
+      this.stopDrag?.(true);
+      this.graph = this.copyGraph(graph); this.selectedNode = this.graph.nodes[0] ?? null; this.selectedEdgeId = null;
       this.notice = 'Playbook importado. Salve uma nova versão para validar e persistir.';
     } catch (error) { this.fail(error); }
     finally { (event.target as HTMLInputElement).value = ''; this.render(); }
@@ -601,17 +628,39 @@ export class AppComponent implements OnInit, OnDestroy {
     catch (error) { this.fail(error); } finally { this.render(); }
   }
 
-  selectNodeById(id: string) { this.selectedNode = this.graph.nodes.find(n => n.id === id) ?? null; this.render(); }
+  selectNodeById(id: string) {
+    this.selectedNode = this.graph.nodes.find(n => n.id === id) ?? null;
+    this.selectedEdgeId = null;
+    this.render();
+  }
   async selectFlowById(id: number) { const flow = this.flows.find(f => f.id === Number(id)); if (flow) await this.selectFlow(flow); }
   async createCollaborativeFlow() { const template = this.flowTemplates.find(t => t.key === 'collaborative-agents'); if (template) await this.createFlow(template); }
   async selectFlow(flow: Flow) {
+    this.stopDrag?.(true);
+    const token = ++this.flowLoadToken;
+    this.selectedFlow = {...flow};
+    this.graph = this.withLocalPositions(flow.id, flow.graph ?? {rootId: '', nodes: [], edges: []});
+    this.selectedNode = this.graph.nodes[0] ?? null;
+    this.selectedEdgeId = null;
+    this.connectingFromId = '';
+    this.flowVersions = [];
+    this.flowLoading = !flow.graph;
+    this.layoutStatus = '';
+    this.render();
+    // Version-history latency must not delay opening the graph or inspector.
+    void this.api.flowVersions(flow.id).then(result => {
+      if (token === this.flowLoadToken) { this.flowVersions = result.versions; this.render(); }
+    }).catch(error => { if (token === this.flowLoadToken) { this.fail(error); this.render(); } });
+    if (flow.graph) return;
     try {
-      const [detail, versions] = await Promise.all([this.api.flow(flow.id), this.api.flowVersions(flow.id)]);
+      const detail = await this.api.flow(flow.id);
+      if (token !== this.flowLoadToken) return;
       this.selectedFlow = detail.flow;
-      this.graph = this.copyGraph(detail.flow.graph ?? {rootId: '', nodes: [], edges: []});
+      this.graph = this.withLocalPositions(flow.id, detail.flow.graph ?? {rootId: '', nodes: [], edges: []});
+      this.flows = this.flows.map(item => item.id === flow.id ? {...item, graph: detail.flow.graph} : item);
       this.selectedNode = this.graph.nodes[0] ?? null;
-      this.flowVersions = versions.versions;
-    } catch (error) { this.fail(error); } finally { this.render(); }
+    } catch (error) { if (token === this.flowLoadToken) this.fail(error); }
+    finally { if (token === this.flowLoadToken) { this.flowLoading = false; this.render(); } }
   }
 
   addAgent() {
@@ -619,6 +668,7 @@ export class AppComponent implements OnInit, OnDestroy {
     const node = this.newNode(120 + Math.floor(index / 4) * 300, 100 + (index % 4) * 180, `Agente ${index + 1}`);
     this.graph = {...this.graph, rootId: this.graph.rootId || node.id, nodes: [...this.graph.nodes, node]};
     this.selectedNode = node;
+    this.selectedEdgeId = null;
     this.render();
   }
 
@@ -636,12 +686,14 @@ export class AppComponent implements OnInit, OnDestroy {
     const nodes = this.graph.nodes.filter(item => item.id !== node.id);
     this.graph = {nodes, edges: this.graph.edges.filter(edge => edge.source !== node.id && edge.target !== node.id), rootId: this.graph.rootId === node.id ? (nodes[0]?.id ?? '') : this.graph.rootId};
     this.selectedNode = nodes[0] ?? null;
+    this.selectedEdgeId = null;
     this.render();
   }
 
   defineRoot(node: FlowNode) { this.graph = {...this.graph, rootId: node.id}; this.notice = `${node.name} definido como root.`; this.render(); }
   beginConnection(node: FlowNode, event: Event) {
     event.stopPropagation();
+    this.selectedEdgeId = null;
     this.connectingFromId = this.connectingFromId === node.id ? '' : node.id;
     this.selectedNode = node;
     this.notice = this.connectingFromId ? `Selecione o agente que ${node.name} poderá invocar.` : '';
@@ -650,6 +702,8 @@ export class AppComponent implements OnInit, OnDestroy {
   cancelConnection() { this.connectingFromId = ''; this.render(); }
   handleNodeClick(node: FlowNode, event: Event) {
     event.stopPropagation();
+    if (this.draggedClickId === node.id) { this.draggedClickId = null; return; }
+    this.selectedEdgeId = null;
     if (this.connectingFromId && this.connectingFromId !== node.id) {
       this.connectTo(node);
       return;
@@ -672,19 +726,195 @@ export class AppComponent implements OnInit, OnDestroy {
     this.notice = `${sourceName} agora pode invocar ${target.name}. Salve uma nova versão para persistir.`;
     this.render();
   }
-  removeEdge(edge: FlowEdge) { this.graph = {...this.graph, edges: this.graph.edges.filter(item => item.id !== edge.id)}; this.render(); }
+  get selectedEdge() { return this.graph.edges.find(edge => edge.id === this.selectedEdgeId) ?? null; }
+  get canvasWidth() { return Math.max(1500, ...this.graph.nodes.map(node => node.x + 260)); }
+  get canvasHeight() { return Math.max(900, ...this.graph.nodes.map(node => node.y + 180)); }
 
-  onNodeDragStart(event: DragEvent, node: FlowNode) { event.dataTransfer?.setData('text/plain', node.id); }
-  onCanvasDragOver(event: DragEvent) { event.preventDefault(); }
-  onCanvasDrop(event: DragEvent) {
+  selectEdge(edge: FlowEdge, event: Event) {
     event.preventDefault();
-    const node = this.graph.nodes.find(item => item.id === event.dataTransfer?.getData('text/plain'));
-    if (!node) return;
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    node.x = Math.max(12, Math.round(event.clientX - rect.left - 110));
-    node.y = Math.max(12, Math.round(event.clientY - rect.top - 35));
-    this.graph = {...this.graph, nodes: [...this.graph.nodes]};
+    event.stopPropagation();
+    this.selectedEdgeId = edge.id;
+    this.selectedNode = null;
+    this.connectingFromId = '';
+    this.render();
   }
+
+  clearCanvasSelection(event: MouseEvent) {
+    if (event.target !== event.currentTarget) return;
+    this.selectedEdgeId = null;
+    this.render();
+  }
+
+  removeEdge(edge: FlowEdge) {
+    this.graph = {...this.graph, edges: this.graph.edges.filter(item => item.id !== edge.id)};
+    if (this.selectedEdgeId === edge.id) this.selectedEdgeId = null;
+    this.notice = 'Ligação removida. Salve uma versão para persistir a alteração.';
+    this.render();
+  }
+
+  @HostListener('document:keydown', ['$event'])
+  onEditorKeyDown(event: KeyboardEvent) {
+    if (event.key === 'Escape' && this.stopDrag) { event.preventDefault(); this.stopDrag(true); return; }
+    if (this.page !== 'flows' || event.key !== 'Delete' || event.ctrlKey || event.altKey || event.metaKey) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, [contenteditable], [role="textbox"]')) return;
+    if (this.selectedEdge) { event.preventDefault(); this.removeEdge(this.selectedEdge); }
+  }
+
+  onNodePointerDown(event: PointerEvent, node: FlowNode) {
+    if (event.button !== 0 || !event.isPrimary || this.connectingFromId || this.flowLoading) return;
+    if ((event.target as HTMLElement).closest('button, input, textarea, select, a')) return;
+    this.stopDrag?.(true);
+    event.preventDefault();
+    const card = event.currentTarget as HTMLElement;
+    const canvas = card.closest('.canvas') as HTMLElement;
+    const scroller = canvas.parentElement!;
+    const flowId = this.selectedFlow?.id;
+    const origin = {x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY,
+      scrollX: scroller.scrollLeft, scrollY: scroller.scrollTop};
+    this.selectedNode = node;
+    this.selectedEdgeId = null;
+    this.draggingNodeId = node.id;
+    this.draggedClickId = null;
+    this.render();
+    card.focus({preventScroll: true});
+    const edgeGroups = Array.from(canvas.querySelectorAll<SVGGElement>('[data-edge-id]'));
+    const connections = this.graph.edges.filter(edge => edge.source === node.id || edge.target === node.id).map(edge => ({
+      edge, lines: edgeGroups
+        .filter(group => group.dataset['edgeId'] === edge.id).flatMap(group => Array.from(group.querySelectorAll('line')))
+    }));
+    let lastX = event.clientX, lastY = event.clientY, frame = 0, moved = false, finished = false, cancelledDrag = false;
+    const paint = () => {
+      frame = 0;
+      node.x = cancelledDrag ? origin.x : Math.max(12, Math.min(4000, origin.x + lastX - origin.pointerX + scroller.scrollLeft - origin.scrollX));
+      node.y = cancelledDrag ? origin.y : Math.max(12, Math.min(4000, origin.y + lastY - origin.pointerY + scroller.scrollTop - origin.scrollY));
+      moved ||= Math.abs(node.x - origin.x) + Math.abs(node.y - origin.y) > 2;
+      card.style.left = `${node.x}px`;
+      card.style.top = `${node.y}px`;
+      canvas.style.width = `${this.canvasWidth}px`;
+      canvas.style.height = `${this.canvasHeight}px`;
+      for (const connection of connections) {
+        const points = this.edgeLine(connection.edge);
+        for (const line of connection.lines) for (const [name, value] of Object.entries(points)) line.setAttribute(name, String(value));
+      }
+    };
+    const move = (next: PointerEvent) => {
+      if (next.pointerId !== event.pointerId) return;
+      lastX = next.clientX; lastY = next.clientY;
+      if (!frame) frame = requestAnimationFrame(paint);
+    };
+    const finish = (cancelled: boolean) => {
+      if (finished) return;
+      finished = true;
+      if (frame) cancelAnimationFrame(frame);
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      document.removeEventListener('pointercancel', cancel);
+      card.removeEventListener('lostpointercapture', cancel);
+      window.removeEventListener('blur', blur);
+      cancelledDrag = cancelled;
+      paint();
+      this.stopDrag = undefined;
+      if (card.hasPointerCapture(event.pointerId)) card.releasePointerCapture(event.pointerId);
+      this.zone.run(() => {
+        this.draggingNodeId = null;
+        this.draggedClickId = !cancelled && moved ? node.id : null;
+        if (!cancelled && moved && flowId) this.queuePosition(flowId, {id: node.id, x: node.x, y: node.y});
+        if (!this.destroyed) this.render();
+      });
+    };
+    const up = (next: PointerEvent) => {
+      if (next.pointerId !== event.pointerId) return;
+      lastX = next.clientX; lastY = next.clientY; finish(false);
+    };
+    const cancel = (next: PointerEvent) => { if (next.pointerId === event.pointerId) finish(true); };
+    const blur = () => finish(true);
+    this.stopDrag = finish;
+    // Pointer traffic paints only the dragged card and its incident lines. It
+    // does not run Angular change detection or HTTP work on every pointer move.
+    this.zone.runOutsideAngular(() => {
+      card.setPointerCapture(event.pointerId);
+      document.addEventListener('pointermove', move, {passive: true});
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', cancel);
+      card.addEventListener('lostpointercapture', cancel);
+      window.addEventListener('blur', blur);
+    });
+  }
+
+  private withLocalPositions(flowId: number, saved: FlowGraph) {
+    const graph = this.copyGraph(saved);
+    for (const node of graph.nodes) {
+      const position = this.localPositions.get(flowId)?.get(node.id);
+      if (position) { node.x = position.x; node.y = position.y; }
+    }
+    return graph;
+  }
+
+  private queuePosition(flowId: number, position: NodePosition) {
+    if (!this.localPositions.has(flowId)) this.localPositions.set(flowId, new Map());
+    this.localPositions.get(flowId)!.set(position.id, position);
+    if (!this.pendingPositions.has(flowId)) this.pendingPositions.set(flowId, new Map());
+    this.pendingPositions.get(flowId)!.set(position.id, position);
+    this.layoutStatus = 'Layout a guardar…';
+    this.layoutError = false;
+    if (this.layoutTimer) clearTimeout(this.layoutTimer);
+    this.layoutTimer = setTimeout(() => { void this.flushPositions(); }, 150);
+  }
+
+  private enqueuePersistence(action: () => Promise<void>) {
+    const task = this.persistenceTask.then(action);
+    this.persistenceTask = task.catch(() => {});
+    return task;
+  }
+
+  flushPositions(): Promise<void> {
+    if (this.layoutTimer) clearTimeout(this.layoutTimer);
+    this.layoutTimer = undefined;
+    const batch = this.pendingPositions;
+    this.pendingPositions = new Map();
+    if (!batch.size) return this.persistenceTask;
+    return this.enqueuePersistence(async () => {
+      for (const [flowId, positions] of batch) {
+        try {
+          // Merge only layout into the latest persisted graph. Unsaved prompts,
+          // tools, nodes and edges are not implicitly saved by a drag gesture.
+          const {flow} = await this.api.flow(flowId);
+          const graph = this.copyGraph(flow.graph!);
+          let changed = false;
+          for (const node of graph.nodes) {
+            const position = positions.get(node.id);
+            if (position && (node.x !== position.x || node.y !== position.y)) {
+              node.x = position.x; node.y = position.y; changed = true;
+            }
+          }
+          if (changed) {
+            const result = await this.api.saveFlowVersion(flowId, graph);
+            this.flows = this.flows.map(item => item.id === flowId ? {...item, activeVersion: result.version.version, graph: result.version.graph} : item);
+            if (this.selectedFlow?.id === flowId) {
+              this.selectedFlow.activeVersion = result.version.version;
+              this.selectedFlow.graph = result.version.graph;
+              const versions = await this.api.flowVersions(flowId);
+              if (this.selectedFlow?.id === flowId) this.flowVersions = versions.versions;
+            }
+          }
+          if (this.selectedFlow?.id === flowId) {
+            this.layoutStatus = [...positions.keys()].some(id => !graph.nodes.some(node => node.id === id))
+              ? 'Guarde uma versão para persistir os agentes novos.' : 'Layout guardado';
+            this.layoutError = false;
+          }
+        } catch {
+          if (!this.pendingPositions.has(flowId)) this.pendingPositions.set(flowId, new Map());
+          const pending = this.pendingPositions.get(flowId)!;
+          for (const [id, position] of positions) if (!pending.has(id)) pending.set(id, position);
+          this.layoutStatus = 'Não foi possível guardar o layout.';
+          this.layoutError = true;
+        }
+      }
+      if (!this.destroyed) this.render();
+    });
+  }
+
   edgeLine(edge: FlowEdge) {
     const source = this.graph.nodes.find(node => node.id === edge.source);
     const target = this.graph.nodes.find(node => node.id === edge.target);
@@ -695,20 +925,42 @@ export class AppComponent implements OnInit, OnDestroy {
 
   async saveFlow() {
     if (!this.selectedFlow || this.savingFlow) return;
-    if (!this.graph.rootId) { this.error = 'Defina um agente root.'; return; }
+    if (!this.graph.rootId) { this.error = 'Defina um agente root.'; this.render(); return; }
+    const {id, name, description} = this.selectedFlow;
+    const graph = this.copyGraph(this.graph);
+    const layoutAtSave = new Map(this.localPositions.get(id));
     this.savingFlow = true;
+    this.render();
     try {
-      await this.api.renameFlow(this.selectedFlow.id, this.selectedFlow.name, this.selectedFlow.description);
-      const result = await this.api.saveFlowVersion(this.selectedFlow.id, this.copyGraph(this.graph));
-      this.selectedFlow.activeVersion = result.version.version;
-      this.flows = this.flows.map(item => item.id === this.selectedFlow?.id ? {...item, name: this.selectedFlow!.name, activeVersion: result.version.version} : item);
-      this.flowVersions = (await this.api.flowVersions(this.selectedFlow.id)).versions;
-      this.notice = `Flow salvo na versão ${result.version.version}.`;
+      void this.flushPositions();
+      await this.enqueuePersistence(async () => {
+        await this.api.renameFlow(id, name, description);
+        const result = await this.api.saveFlowVersion(id, graph);
+        this.flows = this.flows.map(item => item.id === id ? {...item, name, activeVersion: result.version.version, graph: result.version.graph} : item);
+        if (this.selectedFlow?.id === id) {
+          this.selectedFlow.activeVersion = result.version.version;
+          this.selectedFlow.graph = result.version.graph;
+          const versions = await this.api.flowVersions(id);
+          if (this.selectedFlow?.id === id) this.flowVersions = versions.versions;
+        }
+        for (const [nodeId, position] of layoutAtSave) {
+          if (this.localPositions.get(id)?.get(nodeId) === position) this.localPositions.get(id)!.delete(nodeId);
+          if (this.pendingPositions.get(id)?.get(nodeId) === position) this.pendingPositions.get(id)!.delete(nodeId);
+        }
+        this.notice = `Flow salvo na versão ${result.version.version}.`;
+      });
     } catch (error) { this.fail(error); }
     finally { this.savingFlow = false; this.render(); }
   }
 
-  restoreVersion(version: {version: number; graph: FlowGraph}) { this.graph = this.copyGraph(version.graph); this.selectedNode = this.graph.nodes[0] ?? null; this.notice = `Versão ${version.version} carregada no editor.`; }
+  restoreVersion(version: {version: number; graph: FlowGraph}) {
+    this.stopDrag?.(true);
+    this.graph = this.copyGraph(version.graph);
+    this.selectedNode = this.graph.nodes[0] ?? null;
+    this.selectedEdgeId = null;
+    this.notice = `Versão ${version.version} carregada no editor.`;
+    this.render();
+  }
 
   async addMemory() {
     if (!this.project || !this.memoryContent.trim()) return;
