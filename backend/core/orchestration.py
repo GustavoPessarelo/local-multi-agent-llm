@@ -65,7 +65,18 @@ def validate_graph(graph: dict) -> dict:
         node["systemPrompt"] = str(node.get("systemPrompt") or node.get("prompt", ""))[:12_000]
         node["x"] = max(0, min(float(node.get("x", 0)), 4000))
         node["y"] = max(0, min(float(node.get("y", 0)), 4000))
-        for legacy in ("prompt", "model", "tools", "memory", "type"):
+        model = node.get("model", "")
+        if model is None:
+            model = ""
+        if not isinstance(model, str) or len(model) > 240:
+            raise ValueError("O modelo do agente deve ser um identificador de até 240 caracteres.")
+        node["model"] = model.strip()
+        role = node.get("precisionRole", "") or ""
+        if not isinstance(role, str) or (role and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", role)):
+            raise ValueError("O papel do agente deve usar até 80 letras, números, _ ou -.")
+        if role:
+            node["precisionRole"] = role
+        for legacy in ("prompt", "tools", "memory", "type"):
             node.pop(legacy, None)
     for edge in edges:
         if edge.get("source") not in known or edge.get("target") not in known or edge.get("source") == edge.get("target"):

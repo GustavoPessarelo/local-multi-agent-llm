@@ -9,7 +9,7 @@ from django.conf import settings
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 
-from .local_llm import complete, stream_chat
+from .local_llm import stream_chat
 from .memory import memory_context
 from .models import AuditEvent, ChatRun, MemoryEntry, Message, ToolDefinition, ToolInvocation
 from .profiling import write_profile
@@ -51,6 +51,10 @@ def append_event(run: ChatRun, event_type: str, **payload) -> dict:
 
 def cancellation_requested(run: ChatRun) -> bool:
     return ChatRun.objects.filter(id=run.id, cancel_requested=True).exists()
+
+
+def _record_inference(run: ChatRun, metrics: dict) -> None:
+    append_event(run, "inference_metrics", metrics=metrics)
 
 
 def _finalize(run: ChatRun, status: str, output: str = "", error: str = "") -> None:
@@ -96,10 +100,15 @@ def _tool_request(run: ChatRun) -> bool:
     descriptions = [{"name": tool.name, "description": tool.description, "input_schema": tool.input_schema} for tool in allowed]
     resources = [{"id": item.id, "name": item.name} for item in run.conversation.project.resources.all()]
     try:
-        raw = complete(run.model, [
+        messages = [
             {"role": "system", "content": "Decida se uma tool é necessária. Responda somente JSON: {\"tool\": nome-ou-null, \"arguments\": {}}. Tools: " + json.dumps(descriptions, ensure_ascii=False) + ". Resources: " + json.dumps(resources, ensure_ascii=False)},
             {"role": "user", "content": run.user_message.content},
-        ])
+        ]
+        raw = "".join(stream_chat(
+            run.model, messages, should_cancel=lambda: cancellation_requested(run),
+            run_id=run.id, agent_id="tool_selection",
+            on_metrics=(lambda metrics: _record_inference(run, metrics)) if run.profiling_enabled else None,
+        ))
         match = re.search(r"\{.*\}", raw, re.S)
         decision = json.loads(match.group(0) if match else raw)
         tool = next((item for item in allowed if item.name == decision.get("tool")), None)
@@ -135,7 +144,10 @@ def _history(run: ChatRun) -> list[dict]:
     return history
 
 
-def _stream_response(run: ChatRun, messages: list[dict], expose: bool = True) -> str:
+def _stream_response(
+    run: ChatRun, messages: list[dict], agent_id: str, targets=(), *,
+    expose: bool = True, model: str | None = None, successor_models=None, successors=None, agent_role=None,
+) -> str:
     assembled = ""
     pending = ""
     last_flush = monotonic()
@@ -143,7 +155,16 @@ def _stream_response(run: ChatRun, messages: list[dict], expose: bool = True) ->
     def cancelled():
         return cancellation_requested(run)
 
-    for delta in stream_chat(run.model, messages, should_cancel=cancelled):
+    for delta in stream_chat(
+        model or run.model, messages, should_cancel=cancelled, run_id=run.id, agent_id=agent_id,
+        successors=(successors if successors is not None else
+                    [{"agent_id": target, "model": (successor_models or {}).get(target, run.model)} for target in targets]),
+        graph_id=str(run.flow_version_id) if run.flow_version_id else None,
+        route_protocol=bool(run.flow_version_id),
+        session_id=run.conversation_id,
+        agent_role=agent_role,
+        on_metrics=(lambda metrics: _record_inference(run, metrics)) if run.profiling_enabled else None,
+    ):
         if not run.first_token_at:
             run.first_token_at = timezone.now()
             run.save(update_fields=["first_token_at"])
@@ -167,7 +188,7 @@ def _execute_single(run: ChatRun) -> str:
         instruction="Responder diretamente à conversa usando o modelo local.",
         availableDelegations=[], memoryPreview="Memória incorporada ao histórico da conversa quando aplicável.",
     )
-    output = _stream_response(run, _history(run))
+    output = _stream_response(run, _history(run), "single")
     append_event(
         run, "agent_completed", agentId="single", agentName="Agente", decision="final",
         result=trace_text(output), durationMs=round((monotonic() - started) * 1000), delegated=False,
@@ -182,6 +203,33 @@ def _parse_agent_result(text: str, allowed: set[str]) -> tuple[str | None, str]:
         return match.group(1), task
     final = re.sub(r"^\s*FINAL\s*:?\s*", "", text, count=1, flags=re.I)
     return None, final.strip()
+
+
+def reachable_successors(graph, current_id, default_model, depth_limit=4):
+    """Bounded graph metadata only; routing prompts and graph semantics are unchanged."""
+    nodes = {str(node["id"]): node for node in graph.get("nodes", [])}
+    children = {}
+    for edge in graph.get("edges", []):
+        source, target = str(edge.get("source")), str(edge.get("target"))
+        if source in nodes and target in nodes:
+            children.setdefault(source, []).append(target)
+    result, queue, expanded = [], [(current_id, 0)], set()
+    while queue and len(result) < 128:
+        parent, depth = queue.pop(0)
+        if parent in expanded or depth >= depth_limit:
+            continue
+        expanded.add(parent)
+        for target in dict.fromkeys(children.get(parent, [])):
+            hint = {"agent_id": target, "model": nodes[target].get("model") or default_model,
+                    "parent_agent_id": parent, "depth": depth + 1}
+            if nodes[target].get("precisionRole"):
+                hint["role"] = nodes[target]["precisionRole"]
+            result.append(hint)
+            if len(json.dumps(result, separators=(",", ":"))) > 7000 or len(result) > 128:
+                result.pop()
+                return result
+            queue.append((target, depth + 1))
+    return result
 
 
 def _execute_flow(run: ChatRun) -> str:
@@ -220,14 +268,20 @@ def _execute_flow(run: ChatRun) -> str:
         user = f"Solicitação atual:\n{delegated_task}\n\nContexto de outros agentes:\n{context}\n\nMemória relevante:\n{memory or 'Nenhuma'}"
         agent_started = monotonic()
         append_event(
-            run, "agent_started", agentId=current_id, agentName=node["name"], depth=depth,
+            run, "agent_started", model=node.get("model") or run.model, agentId=current_id, agentName=node["name"], depth=depth,
             message=f"{node['name']} está analisando a solicitação.",
             objective=trace_text(delegated_task), instruction=trace_text(node.get("systemPrompt", "")),
             contextPreview=trace_text(context, 4_000), memoryPreview=trace_text(memory or "Nenhuma", 4_000),
             availableDelegations=[{"id": target, "name": nodes[target]["name"]} for target in targets],
             tool=str(tool_result.tool.name) if tool_result else None,
         )
-        raw = _stream_response(run, [{"role": "system", "content": system}, {"role": "user", "content": user}], expose=False)
+        raw = _stream_response(
+            run, [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            current_id, targets, expose=False, model=node.get("model") or run.model,
+            agent_role=node.get("precisionRole"),
+            successor_models={target: nodes[target].get("model") or run.model for target in targets},
+            successors=reachable_successors(graph, current_id, run.model),
+        )
         target, content = _parse_agent_result(raw, set(targets))
         append_event(
             run, "agent_completed", agentId=current_id, agentName=node["name"], delegated=bool(target),
@@ -293,8 +347,11 @@ def execute_chat_run(run_id: int) -> None:
             )
         AuditEvent.objects.create(project=run.conversation.project, event_type="chat_run_completed", payload={"run_id": run.id})
     except Exception as error:
-        append_event(run, "failed", error=str(error))
-        _finalize(run, "failed", run.output, str(error))
+        if cancellation_requested(run):
+            _cancel(run)
+        else:
+            append_event(run, "failed", error=str(error))
+            _finalize(run, "failed", run.output, str(error))
     finally:
         close_old_connections()
 

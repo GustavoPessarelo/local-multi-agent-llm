@@ -1,0 +1,28 @@
+{
+  "engines": {
+    "pytorch": {
+      "url": "http://127.0.0.1:1237/v1",
+      "models": {
+        "Qwen/Qwen2.5-3B-Instruct": "Qwen/Qwen2.5-3B-Instruct",
+        "Qwen/Qwen2.5-7B-Instruct": "Qwen/Qwen2.5-7B-Instruct",
+        "Qwen/Qwen2.5-0.5B-Instruct": "Qwen/Qwen2.5-0.5B-Instruct",
+        "pytorch/Qwen2.5-3B-Instruct": "Qwen/Qwen2.5-3B-Instruct",
+        "pytorch/Qwen2.5-7B-Instruct": "Qwen/Qwen2.5-7B-Instruct"
+      }
+    },
+    "vllm": {
+      "url": "http://127.0.0.1:1238/v1",
+      "models": {
+        "vllm/Qwen2.5-3B-Instruct": "Qwen2.5-3B-Instruct",
+        "vllm/Qwen2.5-7B-Instruct": "Qwen2.5-7B-Instruct"
+      }
+    },
+    "trtllm": {
+      "url": "http://127.0.0.1:1239/v1",
+      "models": {
+        "trtllm/Qwen2.5-3B-Instruct": "qwen2.5-3b-aa8e725",
+        "trtllm/Qwen2.5-7B-Instruct": "data/checkpoints/qwen2.5-7b-a09a354"
+      }
+    }
+  }
+}

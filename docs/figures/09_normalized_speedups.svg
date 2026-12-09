@@ -1,0 +1,308 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="828pt" height="532.8pt" viewBox="0 0 828 532.8" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:date>2026-12-09T01:10:28.220705</dc:date>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 532.8 
+L 828 532.8 
+L 828 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 356.04 442.224 
+L 803.16 442.224 
+L 803.16 79.92 
+L 356.04 79.92 
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="matplotlib.axis_1">
+    <g id="xtick_1">
+     <g id="line2d_1">
+      <path d="M 356.04 442.224 
+L 356.04 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke: #dde3ea; stroke-opacity: 0.7; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_2">
+      <defs>
+       <path id="m48da0c19ec" d="M 0 0 
+L 0 3.5 
+" style="stroke: #000000; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#m48da0c19ec" x="356.04" y="442.224" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_1">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="356.04" y="456.821656" transform="rotate(-0 356.04 456.821656)">0.0</text>
+     </g>
+    </g>
+    <g id="xtick_2">
+     <g id="line2d_3">
+      <path d="M 439.573007 442.224 
+L 439.573007 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke: #dde3ea; stroke-opacity: 0.7; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_4">
+      <g>
+       <use xlink:href="#m48da0c19ec" x="439.573007" y="442.224" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_2">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="439.573007" y="456.821656" transform="rotate(-0 439.573007 456.821656)">0.5</text>
+     </g>
+    </g>
+    <g id="xtick_3">
+     <g id="line2d_5">
+      <path d="M 523.106013 442.224 
+L 523.106013 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke: #dde3ea; stroke-opacity: 0.7; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_6">
+      <g>
+       <use xlink:href="#m48da0c19ec" x="523.106013" y="442.224" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_3">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="523.106013" y="456.821656" transform="rotate(-0 523.106013 456.821656)">1.0</text>
+     </g>
+    </g>
+    <g id="xtick_4">
+     <g id="line2d_7">
+      <path d="M 606.63902 442.224 
+L 606.63902 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke: #dde3ea; stroke-opacity: 0.7; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_8">
+      <g>
+       <use xlink:href="#m48da0c19ec" x="606.63902" y="442.224" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_4">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="606.63902" y="456.821656" transform="rotate(-0 606.63902 456.821656)">1.5</text>
+     </g>
+    </g>
+    <g id="xtick_5">
+     <g id="line2d_9">
+      <path d="M 690.172027 442.224 
+L 690.172027 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke: #dde3ea; stroke-opacity: 0.7; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_10">
+      <g>
+       <use xlink:href="#m48da0c19ec" x="690.172027" y="442.224" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_5">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="690.172027" y="456.821656" transform="rotate(-0 690.172027 456.821656)">2.0</text>
+     </g>
+    </g>
+    <g id="xtick_6">
+     <g id="line2d_11">
+      <path d="M 773.705033 442.224 
+L 773.705033 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke: #dde3ea; stroke-opacity: 0.7; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_12">
+      <g>
+       <use xlink:href="#m48da0c19ec" x="773.705033" y="442.224" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_6">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="773.705033" y="456.821656" transform="rotate(-0 773.705033 456.821656)">2.5</text>
+     </g>
+    </g>
+    <g id="text_7">
+     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="579.6" y="470.822438" transform="rotate(-0 579.6 470.822438)">Baseline latency / variant latency (×; higher is faster)</text>
+    </g>
+   </g>
+   <g id="matplotlib.axis_2">
+    <g id="ytick_1">
+     <g id="line2d_13">
+      <defs>
+       <path id="m500f75b9c5" d="M 0 0 
+L -3.5 0 
+" style="stroke: #000000; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#m500f75b9c5" x="356.04" y="114.033039" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_8">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(162.025625 112.501545)">Step 1→2 · 3B weight offload vs GPU-only</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(165.108125 123.304006)">11 matched agent calls; generation time</text>
+     </g>
+    </g>
+    <g id="ytick_2">
+     <g id="line2d_14">
+      <g>
+       <use xlink:href="#m500f75b9c5" x="356.04" y="172.848623" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_9">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(226.379844 171.317129)">Step 3 · LRU vs on-demand</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(231.10625 182.11959)">12-request replay elapsed</text>
+     </g>
+    </g>
+    <g id="ytick_3">
+     <g id="line2d_15">
+      <g>
+       <use xlink:href="#m500f75b9c5" x="356.04" y="231.664208" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_10">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(178.6025 230.132714)">Step 4 · packed vs synchronous (LRU)</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(231.10625 240.935175)">12-request replay elapsed</text>
+     </g>
+    </g>
+    <g id="ytick_4">
+     <g id="line2d_16">
+      <g>
+       <use xlink:href="#m500f75b9c5" x="356.04" y="290.479792" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_11">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(175.870156 288.948298)">Step 5 · graph prefetch vs cost (chain)</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(196.821875 299.750759)">Mean of two replay elapsed times</text>
+     </g>
+    </g>
+    <g id="ytick_5">
+     <g id="line2d_17">
+      <g>
+       <use xlink:href="#m500f75b9c5" x="356.04" y="349.295377" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_12">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(171.792031 347.763882)">Step 6 · joint KV vs DynamicCache (8K)</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(147.795781 358.566343)">Second-request TTFT; capacity configuration</text>
+     </g>
+    </g>
+    <g id="ytick_6">
+     <g id="line2d_18">
+      <g>
+       <use xlink:href="#m500f75b9c5" x="356.04" y="408.110961" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_13">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(255.20375 406.579115)">Step 7 · NF4 vs BF16</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'" transform="translate(151.840156 417.381576)">Two replay means; precision/quality change</text>
+     </g>
+    </g>
+   </g>
+   <g id="patch_3">
+    <path d="M 356.04 96.388364 
+L 402.447035 96.388364 
+L 402.447035 131.677714 
+L 356.04 131.677714 
+z
+" clip-path="url(#p6f1b134eea)" style="fill: #475569"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 356.04 155.203948 
+L 545.070536 155.203948 
+L 545.070536 190.493299 
+L 356.04 190.493299 
+z
+" clip-path="url(#p6f1b134eea)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 356.04 214.019532 
+L 544.44356 214.019532 
+L 544.44356 249.308883 
+L 356.04 249.308883 
+z
+" clip-path="url(#p6f1b134eea)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 356.04 272.835117 
+L 530.941344 272.835117 
+L 530.941344 308.124468 
+L 356.04 308.124468 
+z
+" clip-path="url(#p6f1b134eea)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 356.04 331.650701 
+L 691.419445 331.650701 
+L 691.419445 366.940052 
+L 356.04 366.940052 
+z
+" clip-path="url(#p6f1b134eea)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 356.04 390.466286 
+L 734.955254 390.466286 
+L 734.955254 425.755636 
+L 356.04 425.755636 
+z
+" clip-path="url(#p6f1b134eea)" style="fill: #0072b2"/>
+   </g>
+   <g id="line2d_19">
+    <path d="M 523.106013 442.224 
+L 523.106013 79.92 
+" clip-path="url(#p6f1b134eea)" style="fill: none; stroke-dasharray: 4.81,2.08; stroke-dashoffset: 0; stroke: #d55e00; stroke-width: 1.3"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 356.04 442.224 
+L 356.04 79.92 
+" style="fill: none; stroke: #000000; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 356.04 442.224 
+L 803.16 442.224 
+" style="fill: none; stroke: #000000; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="407.447035" y="116.630695" transform="rotate(-0 407.447035 116.630695)">0.28×</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="550.070536" y="175.44628" transform="rotate(-0 550.070536 175.44628)">1.13×</text>
+   </g>
+   <g id="text_16">
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="549.44356" y="234.261864" transform="rotate(-0 549.44356 234.261864)">1.13×</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="535.941344" y="293.077448" transform="rotate(-0 535.941344 293.077448)">1.05×</text>
+   </g>
+   <g id="text_18">
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="696.419445" y="351.893033" transform="rotate(-0 696.419445 351.893033)">2.01×</text>
+   </g>
+   <g id="text_19">
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="739.955254" y="410.708617" transform="rotate(-0 739.955254 410.708617)">2.27×</text>
+   </g>
+  </g>
+  <g id="text_20">
+   <text style="font-weight: 700; font-size: 16px; font-family: 'DejaVu Sans'; text-anchor: start" x="62.1" y="28.1415" transform="rotate(-0 62.1 28.1415)">Normalized speedups within individual experiments</text>
+  </g>
+  <g id="text_21">
+   <text style="font-size: 8px; font-family: 'DejaVu Sans'; fill: #475569" transform="translate(62.1 507.155156)">Each row has its own baseline and timing scope. Ratios are not cumulative and must not be multiplied.</text>
+   <text style="font-size: 8px; font-family: 'DejaVu Sans'; fill: #475569" transform="translate(62.1 516.757344)">Offload trades speed for memory; quantization changes quality. Cross-OS Step 8 is deliberately excluded.</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p6f1b134eea">
+   <rect x="356.04" y="79.92" width="447.12" height="362.304"/>
+  </clipPath>
+ </defs>
+</svg>

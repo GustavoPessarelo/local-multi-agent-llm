@@ -1,0 +1,1358 @@
+{
+  "quantization": {
+    "bf16": {
+      "replay_seconds": [
+        20.6994379000389,
+        20.348753400001442
+      ],
+      "models": {
+        "Qwen/Qwen2.5-3B-Instruct": {
+          "weight_gib": 5.748008728027344,
+          "cpu_weight_layers": 0,
+          "tpot_ms": [
+            40.722054762660434,
+            41.43141666593562
+          ],
+          "quality_successes": 18,
+          "quality_n": 32,
+          "quality_latency_ms": 564.5564437509165
+        },
+        "Qwen/Qwen2.5-7B-Instruct": {
+          "weight_gib": 14.18519115447998,
+          "cpu_weight_layers": 24,
+          "tpot_ms": [
+            788.7605928595544,
+            778.4486357143448
+          ],
+          "quality_successes": 16,
+          "quality_n": 32,
+          "quality_latency_ms": 7545.251434376041
+        }
+      },
+      "workflow": {
+        "n": 12,
+        "completed": 1,
+        "successes": 1,
+        "median_latency_ms": 832.0
+      }
+    },
+    "int8": {
+      "replay_seconds": [
+        14.779405799985398,
+        14.535502199985785
+      ],
+      "models": {
+        "Qwen/Qwen2.5-3B-Instruct": {
+          "weight_gib": 3.1659469604492188,
+          "cpu_weight_layers": 0,
+          "tpot_ms": [
+            51.64360714289138,
+            49.48651666789027
+          ],
+          "quality_successes": 18,
+          "quality_n": 32,
+          "quality_latency_ms": 740.2180187509657
+        },
+        "Qwen/Qwen2.5-7B-Instruct": {
+          "weight_gib": 7.6033477783203125,
+          "cpu_weight_layers": 19,
+          "tpot_ms": [
+            398.1079999981115,
+            397.37701428488697
+          ],
+          "quality_successes": 16,
+          "quality_n": 32,
+          "quality_latency_ms": 3945.2747062523486
+        }
+      },
+      "workflow": {
+        "n": 12,
+        "completed": 12,
+        "successes": 5,
+        "median_latency_ms": 2031.0
+      }
+    },
+    "int4": {
+      "replay_seconds": [
+        8.804587899940088,
+        8.743668899929617
+      ],
+      "models": {
+        "Qwen/Qwen2.5-3B-Instruct": {
+          "weight_gib": 1.9621200561523438,
+          "cpu_weight_layers": 0,
+          "tpot_ms": [
+            51.19824761779802,
+            49.32351904738295
+          ],
+          "quality_successes": 16,
+          "quality_n": 32,
+          "quality_latency_ms": 687.1667124996748
+        },
+        "Qwen/Qwen2.5-7B-Instruct": {
+          "weight_gib": 4.9046735763549805,
+          "cpu_weight_layers": 4,
+          "tpot_ms": [
+            57.54169285812948,
+            60.26915714236176
+          ],
+          "quality_successes": 18,
+          "quality_n": 32,
+          "quality_latency_ms": 825.2859406293283
+        }
+      },
+      "workflow": {
+        "n": 12,
+        "completed": 12,
+        "successes": 2,
+        "median_latency_ms": 891.5
+      }
+    },
+    "mixed": {
+      "replay_seconds": [
+        8.85999999998603,
+        8.732152900018264
+      ],
+      "models": {
+        "Qwen/Qwen2.5-3B-Instruct": {
+          "weight_gib": 1.9692301750183105,
+          "cpu_weight_layers": 0,
+          "tpot_ms": [
+            49.65675714248348,
+            50.517888095263125
+          ],
+          "quality_successes": 16,
+          "quality_n": 32,
+          "quality_latency_ms": 717.232843747297
+        },
+        "Qwen/Qwen2.5-7B-Instruct": {
+          "weight_gib": 4.919465065002441,
+          "cpu_weight_layers": 4,
+          "tpot_ms": [
+            61.92527142827333,
+            61.31690000100727
+          ],
+          "quality_successes": 18,
+          "quality_n": 32,
+          "quality_latency_ms": 906.3136406275589
+        }
+      },
+      "workflow": {
+        "n": 12,
+        "completed": 12,
+        "successes": 2,
+        "median_latency_ms": 792.0
+      }
+    },
+    "nf4": {
+      "replay_seconds": [
+        8.754329299990786,
+        9.344064999982947
+      ],
+      "models": {
+        "Qwen/Qwen2.5-3B-Instruct": {
+          "weight_gib": 1.9527966976165771,
+          "cpu_weight_layers": 0,
+          "tpot_ms": [
+            46.596249998574855,
+            54.167647619449
+          ],
+          "quality_successes": 16,
+          "quality_n": 32,
+          "quality_latency_ms": 668.1817812514055
+        },
+        "Qwen/Qwen2.5-7B-Instruct": {
+          "weight_gib": 4.513900101184845,
+          "cpu_weight_layers": 0,
+          "tpot_ms": [
+            35.5705071436075,
+            33.69337857085546
+          ],
+          "quality_successes": 16,
+          "quality_n": 32,
+          "quality_latency_ms": 544.5276218697472
+        }
+      },
+      "workflow": {
+        "n": 12,
+        "completed": 12,
+        "successes": 4,
+        "median_latency_ms": 646.5
+      }
+    }
+  },
+  "cuda": {
+    "sync": {
+      "elapsed_seconds": 22.621007499998086,
+      "exposed_copy_wait_ms": 13471.639141082764,
+      "effective_h2d_gb_s": 13.291672831361355
+    },
+    "pinned": {
+      "elapsed_seconds": 22.17552109999815,
+      "exposed_copy_wait_ms": 13003.8763961792,
+      "effective_h2d_gb_s": 13.768012220954503
+    },
+    "async": {
+      "elapsed_seconds": 21.207605200004764,
+      "exposed_copy_wait_ms": 12723.739081382751,
+      "effective_h2d_gb_s": 13.954519898766705
+    },
+    "double": {
+      "elapsed_seconds": 20.17195500001253,
+      "exposed_copy_wait_ms": 11235.724514007568,
+      "effective_h2d_gb_s": 14.448933723228322
+    },
+    "packed": {
+      "elapsed_seconds": 20.059077100013383,
+      "exposed_copy_wait_ms": 11416.00267791748,
+      "effective_h2d_gb_s": 14.476394598236906
+    },
+    "adaptive": {
+      "elapsed_seconds": 20.087630599999102,
+      "exposed_copy_wait_ms": 11351.22299194336,
+      "effective_h2d_gb_s": 14.476685294181953
+    },
+    "deep": {
+      "elapsed_seconds": 19.818447100013145,
+      "exposed_copy_wait_ms": 11343.828996658325,
+      "effective_h2d_gb_s": 14.47611954876963
+    }
+  },
+  "graph": {
+    "on-demand": {
+      "chain": [
+        {
+          "elapsed_seconds": 23.092106000010972,
+          "demand_switch_h2d_bytes": 36728689664,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 5398.40049999475
+        },
+        {
+          "elapsed_seconds": 23.443438199989032,
+          "demand_switch_h2d_bytes": 36728689664,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 5510.770299981232
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 23.77382800000487,
+          "demand_switch_h2d_bytes": 40924435968,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 5836.232800007565
+        },
+        {
+          "elapsed_seconds": 24.076598400002695,
+          "demand_switch_h2d_bytes": 40924435968,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 5743.399000013596
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 16.765826399991056,
+          "demand_switch_h2d_bytes": 39844173568,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 5920.2318000170635
+        },
+        {
+          "elapsed_seconds": 16.845406799999182,
+          "demand_switch_h2d_bytes": 39844173568,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 6037.744599991129
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 5.502829000004567,
+          "demand_switch_h2d_bytes": 21479828736,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3253.5214999807067
+        },
+        {
+          "elapsed_seconds": 5.451156800001627,
+          "demand_switch_h2d_bytes": 21479828736,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3199.881499996991
+        }
+      ]
+    },
+    "lru": {
+      "chain": [
+        {
+          "elapsed_seconds": 21.72192169999471,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3956.235600009677
+        },
+        {
+          "elapsed_seconds": 22.371153900006902,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4003.7856999988435
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 22.78780170000391,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3991.1688000283903
+        },
+        {
+          "elapsed_seconds": 22.193955900002038,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4066.034799980116
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 13.27186759999313,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2332.5450999836903
+        },
+        {
+          "elapsed_seconds": 13.142291500000283,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2282.078400006867
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 3.02863860000798,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 928.2942999852821
+        },
+        {
+          "elapsed_seconds": 3.290931699986686,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 940.2504000026966
+        }
+      ]
+    },
+    "lfu": {
+      "chain": [
+        {
+          "elapsed_seconds": 21.948927900011768,
+          "demand_switch_h2d_bytes": 29568746752,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4273.451300003217
+        },
+        {
+          "elapsed_seconds": 22.733590299991192,
+          "demand_switch_h2d_bytes": 29568746752,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4353.15709997667
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 22.402503600009368,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4048.028000004706
+        },
+        {
+          "elapsed_seconds": 21.886312800008454,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4010.8640999969793
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 13.10237120000238,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2324.4256999896606
+        },
+        {
+          "elapsed_seconds": 13.350872800001525,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2320.4287999978988
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 3.2837040000013076,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 947.468399986974
+        },
+        {
+          "elapsed_seconds": 3.3104055000003427,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 961.5853999857791
+        }
+      ]
+    },
+    "cost": {
+      "chain": [
+        {
+          "elapsed_seconds": 22.63263229999575,
+          "demand_switch_h2d_bytes": 30556812288,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4793.67260003346
+        },
+        {
+          "elapsed_seconds": 22.76668559999962,
+          "demand_switch_h2d_bytes": 30556812288,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4705.831700004637
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 22.107664700000896,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 4067.5337999564363
+        },
+        {
+          "elapsed_seconds": 22.121993299995665,
+          "demand_switch_h2d_bytes": 28580681216,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3990.700900001684
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 13.752094800001942,
+          "demand_switch_h2d_bytes": 19352410368,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2886.82290003635
+        },
+        {
+          "elapsed_seconds": 14.119170199992368,
+          "demand_switch_h2d_bytes": 19352410368,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2985.4270000068936
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 3.3505887999926927,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 940.8556999842403
+        },
+        {
+          "elapsed_seconds": 3.179595000008703,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 905.7723999867449
+        }
+      ]
+    },
+    "graph": {
+      "chain": [
+        {
+          "elapsed_seconds": 21.831706099997973,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3812.297399956151
+        },
+        {
+          "elapsed_seconds": 21.99356450000778,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3730.9686000226066
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 21.72007009999652,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3803.1243999867
+        },
+        {
+          "elapsed_seconds": 21.594590200009407,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3715.123899994069
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 13.256782600001316,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2432.0653000177117
+        },
+        {
+          "elapsed_seconds": 13.494277100006002,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2345.9271999745397
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 3.09098670000094,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 913.3763999852818
+        },
+        {
+          "elapsed_seconds": 3.1427227999956813,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 935.5319999885978
+        }
+      ]
+    },
+    "graph-prefetch": {
+      "chain": [
+        {
+          "elapsed_seconds": 21.94917349999014,
+          "demand_switch_h2d_bytes": 25686009600,
+          "speculative_h2d_bytes": 1906606080,
+          "useful_prefetch_bytes": 1906606080,
+          "switch_ms": 3504.8997000267264
+        },
+        {
+          "elapsed_seconds": 21.416319700001623,
+          "demand_switch_h2d_bytes": 25686009600,
+          "speculative_h2d_bytes": 1906606080,
+          "useful_prefetch_bytes": 1906606080,
+          "switch_ms": 3513.4275000164052
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 21.829868000000715,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3794.364300003508
+        },
+        {
+          "elapsed_seconds": 22.361470100004226,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3793.3701999863843
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 13.459396700010984,
+          "demand_switch_h2d_bytes": 17107843840,
+          "speculative_h2d_bytes": 268435456,
+          "useful_prefetch_bytes": 268435456,
+          "switch_ms": 2331.3850999838905
+        },
+        {
+          "elapsed_seconds": 13.730548299994553,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2391.515800030902
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 3.3659077000047546,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 949.2881999904057
+        },
+        {
+          "elapsed_seconds": 3.2161595999932615,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 932.9215999896405
+        }
+      ]
+    },
+    "oracle": {
+      "chain": [
+        {
+          "elapsed_seconds": 21.785630300000776,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3350.265600005514
+        },
+        {
+          "elapsed_seconds": 21.365953700005775,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3377.5012000405695
+        }
+      ],
+      "branch": [
+        {
+          "elapsed_seconds": 21.845016399995075,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3357.166200017673
+        },
+        {
+          "elapsed_seconds": 21.902459799995995,
+          "demand_switch_h2d_bytes": 27592615680,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 3355.438699989463
+        }
+      ],
+      "repeat": [
+        {
+          "elapsed_seconds": 12.950591699991492,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2206.3331000390463
+        },
+        {
+          "elapsed_seconds": 13.1918888999935,
+          "demand_switch_h2d_bytes": 17376279296,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 2140.0954999407986
+        }
+      ],
+      "wrong": [
+        {
+          "elapsed_seconds": 3.1534647999942536,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 902.8457999665989
+        },
+        {
+          "elapsed_seconds": 3.0250588999915635,
+          "demand_switch_h2d_bytes": 7159942912,
+          "speculative_h2d_bytes": 0,
+          "useful_prefetch_bytes": 0,
+          "switch_ms": 901.7127000115579
+        }
+      ]
+    }
+  },
+  "kv": {
+    "2048": {
+      "baseline": {
+        "ttft_ms": 234.15530000056606,
+        "prompt_tokens": 2040,
+        "reused_tokens": 0,
+        "placement_bytes": 6515810304
+      },
+      "joint": {
+        "ttft_ms": 390.42900000640657,
+        "prompt_tokens": 2040,
+        "reused_tokens": 2039,
+        "placement_bytes": 6515810304
+      }
+    },
+    "8192": {
+      "baseline": {
+        "ttft_ms": 1054.249399996479,
+        "prompt_tokens": 8184,
+        "reused_tokens": 0,
+        "placement_bytes": 7195287552
+      },
+      "joint": {
+        "ttft_ms": 525.1640999922529,
+        "prompt_tokens": 8184,
+        "reused_tokens": 8183,
+        "placement_bytes": 7195287552
+      }
+    },
+    "16384": {
+      "baseline": {
+        "ttft_ms": 2447.052999996231,
+        "prompt_tokens": 16376,
+        "reused_tokens": 0,
+        "placement_bytes": 8218697728
+      },
+      "joint": {
+        "ttft_ms": 904.3516999954591,
+        "prompt_tokens": 16376,
+        "reused_tokens": 16375,
+        "placement_bytes": 8218697728
+      }
+    },
+    "32768": {
+      "baseline": {
+        "ttft_ms": 6222.599699991406,
+        "prompt_tokens": 32760,
+        "reused_tokens": 0,
+        "placement_bytes": 8569824256
+      },
+      "joint": {
+        "ttft_ms": 2590.669800003525,
+        "prompt_tokens": 32760,
+        "reused_tokens": 32759,
+        "placement_bytes": 8569824256
+      }
+    }
+  },
+  "engines": {
+    "pytorch-3b": {
+      "backend": "pytorch",
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "configuration": "Windows BF16 packed transfers; 8 GiB shared; context 2048; native SDPA; persistent KV",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 118.5898000258021,
+          "tpot_ms": 40.92109999938628,
+          "tokens_per_second": 20.995135295647952,
+          "elapsed_seconds": 1.5241626000206452
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 85.5812999943737,
+          "tpot_ms": 45.57299354834662,
+          "tokens_per_second": 19.48217949836533,
+          "elapsed_seconds": 1.6425266999867745
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 108.33579997415654,
+          "tpot_ms": 42.46442258121416,
+          "tokens_per_second": 20.612943924123588,
+          "elapsed_seconds": 1.5524225999834016
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 1591.6977000015322,
+          "tpot_ms": 39.249687096960244,
+          "tokens_per_second": 10.900030506482505,
+          "elapsed_seconds": 2.935771599994041
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 2970.5216999864206,
+          "tpot_ms": 37.764006452034074,
+          "tokens_per_second": 7.487054940520817,
+          "elapsed_seconds": 4.274043699988397
+        }
+      ],
+      "ttft_ms": 102.0855500100879,
+      "tpot_ms": 43.24704677386645,
+      "tokens_per_second": 20.23865739700664,
+      "end_to_end_seconds": 1.5833446500037098,
+      "concurrent_tokens_per_second": 22.44783019041705,
+      "peak_process_tree_rss_bytes": 6817538048,
+      "peak_device_used_bytes": 9944875008,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    },
+    "pytorch-7b": {
+      "backend": "pytorch",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "configuration": "Windows BF16 CPU-weight offload; 5 GiB placement / 8 GiB shared; context 2048; native SDPA; persistent KV",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 1003.1925000075717,
+          "tpot_ms": 803.0784290327105,
+          "tokens_per_second": 1.2159044666284462,
+          "elapsed_seconds": 26.317857100017136
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 826.3682999822777,
+          "tpot_ms": 801.1942774201968,
+          "tokens_per_second": 1.1938795466566248,
+          "elapsed_seconds": 26.80337400001008
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 832.7862999867648,
+          "tpot_ms": 798.3867870972326,
+          "tokens_per_second": 1.2426668095734252,
+          "elapsed_seconds": 25.751069999998435
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 26560.321700002532,
+          "tpot_ms": 799.9269935478937,
+          "tokens_per_second": 0.6165345198459908,
+          "elapsed_seconds": 51.903014299983624
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 52724.78630000842,
+          "tpot_ms": 803.130316128391,
+          "tokens_per_second": 0.4115395531224083,
+          "elapsed_seconds": 77.75680309999734
+        }
+      ],
+      "ttft_ms": 914.7803999949247,
+      "tpot_ms": 802.1363532264536,
+      "tokens_per_second": 1.2048920066425355,
+      "end_to_end_seconds": 26.56061555001361,
+      "concurrent_tokens_per_second": 1.234593163081024,
+      "peak_process_tree_rss_bytes": 22056837120,
+      "peak_device_used_bytes": 11617157120,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    },
+    "vllm-3b-bf16": {
+      "backend": "vllm",
+      "model": "Qwen2.5-3B-Instruct",
+      "configuration": "BF16, WSL2, eager, context 2048",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 58.60246999964147,
+          "tpot_ms": 32.69085929033252,
+          "tokens_per_second": 29.84099369188914,
+          "elapsed_seconds": 1.072350348999862
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 57.585915999879944,
+          "tpot_ms": 27.681298580641705,
+          "tokens_per_second": 34.93720842526503,
+          "elapsed_seconds": 0.9159289319995878
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 73.9196680005989,
+          "tpot_ms": 38.0988134838551,
+          "tokens_per_second": 25.49110631710235,
+          "elapsed_seconds": 1.2553397880001285
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 103.28610400028992,
+          "tpot_ms": 37.14776493548162,
+          "tokens_per_second": 25.489567813686097,
+          "elapsed_seconds": 1.2554155580000952
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 103.28323199973966,
+          "tpot_ms": 37.1589688064623,
+          "tokens_per_second": 25.490925634351985,
+          "elapsed_seconds": 1.2553486859997065
+        }
+      ],
+      "ttft_ms": 58.09419299976071,
+      "tpot_ms": 30.18607893548711,
+      "tokens_per_second": 32.38910105857708,
+      "end_to_end_seconds": 0.9941396404997249,
+      "concurrent_tokens_per_second": 76.448654338774,
+      "peak_process_tree_rss_bytes": 4458287104,
+      "peak_device_used_bytes": 11568947200,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    },
+    "vllm-7b-bf16-offload": {
+      "backend": "vllm",
+      "model": "Qwen2.5-7B-Instruct",
+      "configuration": "BF16, WSL2, eager, context 2048, max sequences 3, GPU utilization 0.67, CPU offload 10 GB, native UVA",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 2373.4184239983733,
+          "tpot_ms": 1076.3362753226124,
+          "tokens_per_second": 0.895351847319776,
+          "elapsed_seconds": 35.740139583998825
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 2082.4979429999075,
+          "tpot_ms": 1084.6837091290406,
+          "tokens_per_second": 0.8961592469139084,
+          "elapsed_seconds": 35.7079393089989
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 2074.9678360007238,
+          "tpot_ms": 1149.1533111612596,
+          "tokens_per_second": 0.8488293720930891,
+          "elapsed_seconds": 37.698978207001346
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 3069.8412230012764,
+          "tpot_ms": 1117.1197397419628,
+          "tokens_per_second": 0.8487888893043956,
+          "elapsed_seconds": 37.70077625100021
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 3069.9012959994434,
+          "tpot_ms": 1117.1218595807131,
+          "tokens_per_second": 0.8487888786553743,
+          "elapsed_seconds": 37.7007767239993
+        }
+      ],
+      "ttft_ms": 2227.9581834991404,
+      "tpot_ms": 1080.5099922258264,
+      "tokens_per_second": 0.8957555471168421,
+      "end_to_end_seconds": 35.724039446498864,
+      "concurrent_tokens_per_second": 2.546340611415223,
+      "peak_process_tree_rss_bytes": 14982537216,
+      "peak_device_used_bytes": 11385581568,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    },
+    "trtllm-3b-bf16": {
+      "backend": "trtllm",
+      "model": "qwen2.5-3b-aa8e725",
+      "configuration": "BF16, WSL2, TensorRT-LLM 1.3.0, PyTorch executor, context 2048",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 18.545060000178637,
+          "tpot_ms": 11.667311000036857,
+          "tokens_per_second": 84.10863998668351,
+          "elapsed_seconds": 0.38046031900012167
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 16.235825001785997,
+          "tpot_ms": 11.741398709648731,
+          "tokens_per_second": 84.12699418754066,
+          "elapsed_seconds": 0.3803773130021
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 20.46089400027995,
+          "tpot_ms": 12.367834903172128,
+          "tokens_per_second": 79.19275302765686,
+          "elapsed_seconds": 0.4040773779997835
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 31.70189500087872,
+          "tpot_ms": 12.392194741903129,
+          "tokens_per_second": 76.92297966021124,
+          "elapsed_seconds": 0.41600052599824267
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 31.766531999892322,
+          "tpot_ms": 12.392795870959338,
+          "tokens_per_second": 76.90919518325329,
+          "elapsed_seconds": 0.4160750859991822
+        }
+      ],
+      "ttft_ms": 17.390442500982317,
+      "tpot_ms": 11.704354854842794,
+      "tokens_per_second": 84.11781708711209,
+      "end_to_end_seconds": 0.3804188160011108,
+      "concurrent_tokens_per_second": 230.54666733393418,
+      "peak_process_tree_rss_bytes": 6939385856,
+      "peak_device_used_bytes": 11917574144,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    }
+  },
+  "cuda_timelines": {
+    "sync": {
+      "h2d_copy_ms": 6498.922228515625,
+      "actual_h2d_kernel_overlap_ms": 0.0
+    },
+    "packed": {
+      "h2d_copy_ms": 6181.808436523437,
+      "actual_h2d_kernel_overlap_ms": 205.79994140625
+    },
+    "adaptive": {
+      "h2d_copy_ms": 6181.644778320312,
+      "actual_h2d_kernel_overlap_ms": 206.136658203125
+    }
+  },
+  "engine_limitations": {
+    "vllm-3b-bf16-cudagraphs-limitation": {
+      "status": "startup_timeout",
+      "configuration": "BF16; context 2048; GPU utilization .67; max sequences 3; compilation mode 0; FULL_DECODE_ONLY CUDA Graphs",
+      "reason": "Not ready within the single 105-second readiness attempt; user requested completion within four minutes. Checkpoint still loading; graph execution was not reached. No retry.",
+      "log": "data/inference/step8/vllm-3b-bf16-cudagraphs-server.log"
+    }
+  },
+  "integration_checks": {
+    "trtllm": {
+      "kind": "application_generation_check",
+      "model": "trtllm/Qwen2.5-3B-Instruct",
+      "native_model": "qwen2.5-3b-aa8e725",
+      "backend": "TensorRT-LLM 1.3.0 PyTorch executor",
+      "path": "Angular API proxy -> Django -> existing worker -> inference gateway -> native server",
+      "frontend_status": 200,
+      "native_model_listed": true,
+      "application_model_listed": true,
+      "run_id": 15,
+      "status": "queued",
+      "output": "",
+      "error": "",
+      "actual_application_model": "trtllm/Qwen2.5-3B-Instruct",
+      "success": false,
+      "gateway_generation_verified": true,
+      "temporary_project_removed": true,
+      "application_blocker": "ChatRun 15 remained queued for 60 seconds; the existing worker did not consume it. Cancelled and temporary project removed. No worker investigation or retry.",
+      "gateway_output": "42",
+      "gateway_response_model": "trtllm/Qwen2.5-3B-Instruct",
+      "gateway_usage": {
+        "prompt_tokens": 35,
+        "total_tokens": 38,
+        "completion_tokens": 3,
+        "prompt_tokens_details": {
+          "cached_tokens": 24
+        }
+      }
+    }
+  },
+  "residency_step3": {
+    "on-demand": {
+      "kind": "policy_summary",
+      "policy": "on-demand",
+      "access": [
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+        1,
+        0,
+        1,
+        2,
+        0,
+        1
+      ],
+      "elapsed_seconds": 26.079131999998935,
+      "requests": 12,
+      "counters": {
+        "gpu_hits": 2,
+        "gpu_misses": 10,
+        "host_hits": 12,
+        "host_misses": 0,
+        "gpu_evictions": 9,
+        "host_evictions": 0,
+        "disk_loads": 0
+      },
+      "activation_h2d_bytes": 36728689664,
+      "decode_weight_h2d_bytes": 178988384256,
+      "generated_tokens": 96
+    },
+    "lru": {
+      "kind": "policy_summary",
+      "policy": "lru",
+      "access": [
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+        1,
+        0,
+        1,
+        2,
+        0,
+        1
+      ],
+      "elapsed_seconds": 23.048850800012588,
+      "requests": 12,
+      "counters": {
+        "gpu_hits": 5,
+        "gpu_misses": 7,
+        "host_hits": 12,
+        "host_misses": 0,
+        "gpu_evictions": 5,
+        "host_evictions": 0,
+        "disk_loads": 0
+      },
+      "activation_h2d_bytes": 28580681216,
+      "decode_weight_h2d_bytes": 178988384256,
+      "generated_tokens": 96
+    },
+    "lfu": {
+      "kind": "policy_summary",
+      "policy": "lfu",
+      "access": [
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+        1,
+        0,
+        1,
+        2,
+        0,
+        1
+      ],
+      "elapsed_seconds": 23.033387299990864,
+      "requests": 12,
+      "counters": {
+        "gpu_hits": 4,
+        "gpu_misses": 8,
+        "host_hits": 12,
+        "host_misses": 0,
+        "gpu_evictions": 6,
+        "host_evictions": 0,
+        "disk_loads": 0
+      },
+      "activation_h2d_bytes": 29568746752,
+      "decode_weight_h2d_bytes": 178988384256,
+      "generated_tokens": 96
+    },
+    "cost": {
+      "kind": "policy_summary",
+      "policy": "cost",
+      "access": [
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+        1,
+        0,
+        1,
+        2,
+        0,
+        1
+      ],
+      "elapsed_seconds": 23.362740600001416,
+      "requests": 12,
+      "counters": {
+        "gpu_hits": 3,
+        "gpu_misses": 9,
+        "host_hits": 12,
+        "host_misses": 0,
+        "gpu_evictions": 8,
+        "host_evictions": 0,
+        "disk_loads": 0
+      },
+      "activation_h2d_bytes": 30556812288,
+      "decode_weight_h2d_bytes": 178988384256,
+      "generated_tokens": 96
+    }
+  },
+  "offload_step2": {
+    "gpu": {
+      "generation_ms": 3536.6806000092765,
+      "peak_allocated_gib": 5.811349868774414,
+      "requests": 11
+    },
+    "transfer": {
+      "generation_ms": 12732.1025999845,
+      "peak_allocated_gib": 4.744080543518066,
+      "requests": 11
+    }
+  },
+  "provenance": {
+    "root": "data/inference",
+    "sha256": {
+      "quant-step7/bf16/footprint.jsonl": "b01fd06301d0516758c1423d953cc4e919dcd1a0fa174a12c4e080336715ee21",
+      "quant-step7/bf16/completed.json": "6ebc017dad0b417018758f5b47a730d26e742ef7252449b3d3ee4c2ffaac31f9",
+      "quant-step7/bf16/replay-0.jsonl": "06b22deeb7992a0e1734b70ce597fed1f6262687bab3a8652fe871f18bc2543e",
+      "quant-step7/bf16/replay-1.jsonl": "f1d2dd7e87aa1f0e3d0a5031433645731490e6d9d61b051656e09296e1fc5e65",
+      "quant-step7/bf16/Qwen2.5-3B-Instruct/expanded/evaluation-quality.jsonl": "12de31335b5b79c5c0a68100716bd0dffd4637da303e2f084073e0491742f0e0",
+      "quant-step7/bf16/Qwen2.5-7B-Instruct/expanded/evaluation-quality.jsonl": "81f3160dd82c4285abd3b0956db0365f87073d7ab711ec0bc3507df82e583ece",
+      "quant-step7/bf16/workflows.jsonl": "e63ea4da211215b0729dc80b0fb20a48b6d334cdc9fb7cd74c41fbbf52bbb597",
+      "quant-step7/int8/footprint.jsonl": "c1233bc5117529455a0be51bb87b884f2bfe7ec72d85ff33812afdaebf01a730",
+      "quant-step7/int8/completed.json": "094a9488bea6d619d38a8d834bca00e0369c2b7f1e6f568b0b0873f6e7d1b6d5",
+      "quant-step7/int8/replay-0.jsonl": "c95ce9319b8d929f9f14c5b1e87bbf81f191318f535d071bbc46a34eb1d998f5",
+      "quant-step7/int8/replay-1.jsonl": "949e8d8b5f1acd09d1781a07c25c9399c7c3518304ff3401992244d1f5ebbd60",
+      "quant-step7/int8/Qwen2.5-3B-Instruct/expanded/evaluation-quality.jsonl": "b571adc50cafa8799bbfd2e1c49cd85892412b1c184bfd4d117cd81f7a4e0452",
+      "quant-step7/int8/Qwen2.5-7B-Instruct/expanded/evaluation-quality.jsonl": "6732f7f667d35c4f156034558e12db15f0fd060fdde2428483aed448beb903fa",
+      "quant-step7/int8/workflows.jsonl": "2fd3655ffc0b20c1d184d20a39e869a78634c183097ee303ae2eae80e994619d",
+      "quant-step7/int4/footprint.jsonl": "074f664d5f94d46419ff14d9c4aca1998932e18b463b2cc43b14117f5209b98f",
+      "quant-step7/int4/completed.json": "4360aa5b18c43caa2d93217a83a473b0261bdfa35a9cf904e31092af350e7063",
+      "quant-step7/int4/replay-0.jsonl": "118898583637a7e8ad397825f6a3f1eeaad8688af83a44f59a56d5261b0688b5",
+      "quant-step7/int4/replay-1.jsonl": "881e52a7be6ecbd91bd34dffabeaa31663593c0b6ffffd87f8356211b0bbcae7",
+      "quant-step7/int4/Qwen2.5-3B-Instruct/expanded/evaluation-quality.jsonl": "254c7d091861363bbfb2e85d1b2e427d25c2f5885b2d031d8b984be8c05d93f7",
+      "quant-step7/int4/Qwen2.5-7B-Instruct/expanded/evaluation-quality.jsonl": "d642a1081b61f03d593b875037a65f80e05178674d6b4f35cc3b6af7d93d8145",
+      "quant-step7/int4/workflows.jsonl": "101dbaf8b1a16459ca8603a7f635c2a428ab7fcd3c4d9351727b8517a66895fe",
+      "quant-step7/mixed/footprint.jsonl": "25a91ffd23744989aafef8f3cf2281715548e1254a1674b4de1cf946785bd9b9",
+      "quant-step7/mixed/completed.json": "cb95c06e46bc5162262abc1e4ee0d80d2b2b71cc461bf7ca5158fe9568832cfe",
+      "quant-step7/mixed/replay-0.jsonl": "c857edb3af43371a3d7e9df5e13a4378308f4c3a068beb96ccaa8583a4bbe614",
+      "quant-step7/mixed/replay-1.jsonl": "3af44a82fde56816938f776fb6d25dade59584c2afe4621a8ee1da74325eb7c6",
+      "quant-step7/mixed/Qwen2.5-3B-Instruct/expanded/evaluation-quality.jsonl": "8b17b2f04fb9e14ea55925ef8fa21d50d713cee48f9f653ba0fe0d24e63e21e7",
+      "quant-step7/mixed/Qwen2.5-7B-Instruct/expanded/evaluation-quality.jsonl": "55e67c4e5a2a8188558ef87ef2d61b2f31b1a538d26ca71bb6ad868be4c7b487",
+      "quant-step7/mixed/workflows.jsonl": "4492bba89092d9536fb1fe9cdbf7cc0d87d03fe2551b37d54acbf4d3526f65e7",
+      "quant-step7/nf4/footprint.jsonl": "c949d09cef4f81d434b1438b2a8ce3de5991e112f89d51af95e303c8aa813568",
+      "quant-step7/nf4/completed.json": "3be8d1cad217669193b8bb7b8f3b5e41a0179efe6adc9718606bb894ae2357f8",
+      "quant-step7/nf4/replay-0.jsonl": "365a7ea5ec7d4d26b96daa45566d0e13b5c135a3eaf68b1c68c8909ed17566a9",
+      "quant-step7/nf4/replay-1.jsonl": "557126e20d856546a4fb1b5e8023153ab7d7efbd0ba5446156140f94d024e851",
+      "quant-step7/nf4/Qwen2.5-3B-Instruct/expanded/evaluation-quality.jsonl": "d354a397d2b0fab9ef8636fd1f4c7c29ef3544c63dc43ef01a3b599ef4ff108e",
+      "quant-step7/nf4/Qwen2.5-7B-Instruct/expanded/evaluation-quality.jsonl": "d89fb2907b4825e596832962c14a338a3a405f79710646a9225a1d4c4aa20b2d",
+      "quant-step7/nf4/workflows.jsonl": "d2100a13a6f8a1885661f59b8690760bf58904517795d586227d2d041088f95a",
+      "cuda-step4/validated/measurements.jsonl": "a497f7c92e3cb63bd5f2033db81dba265108c7072759a2556b70d3604c92661c",
+      "cuda-step4/validated/sync/1/timeline-metrics.json": "12f2308d2ce72dee320db4bbea3ab96ca351559d1ca9e60ad3ade316fdc5a23b",
+      "cuda-step4/validated/packed/1/timeline-metrics.json": "64a489c2aacb6f95fcaab24324a9d952dc82a79d664d031fa466f6f9d024172a",
+      "cuda-step4/validated/adaptive/1/timeline-metrics.json": "c7f4d9650375a5df7a4e837c29047d16a386f2a8fab29762622708abb315484d",
+      "graph-step5-matched/on-demand/chain-1.jsonl": "0803fbb0b9302871b2a80bdfe2bb8af81cbc2bf3c54d59e5a3e649e86994a70c",
+      "graph-step5-matched/on-demand/chain-2.jsonl": "d814ebbb5659055e132d25c6b96ebf66095662f6870544ef61b31567cc09de6c",
+      "graph-step5-matched/on-demand/branch-1.jsonl": "84b79cc17b89920605a9aa5baa4efc3baa3503cb0fab0f098af6271646bb2191",
+      "graph-step5-matched/on-demand/branch-2.jsonl": "6156427a978219445786b5d6f7a92c5968799453525abef9815241598a3f9d5e",
+      "graph-step5-matched/on-demand/repeat-1.jsonl": "adea287e68f0721fca5e13f2be4917b1d4700b5276593f06550b676cb812cb6c",
+      "graph-step5-matched/on-demand/repeat-2.jsonl": "cdcadc0db557881fc4f6824784ad596125b9e9b461256536f8163f0bbe0bb394",
+      "graph-step5-matched/on-demand/wrong-1.jsonl": "ef78d2039d4d14b6450bbc5382b3b8cf5b7bd2f6aba902467f79f1ecd27849ae",
+      "graph-step5-matched/on-demand/wrong-2.jsonl": "2854e95124ff4fa6b1529259b3a885381c4f34a8e7946067d119b022e22f38c5",
+      "graph-step5-matched/lru/chain-1.jsonl": "d82e51e680ac828c78cf704994e59e74b2f1c89fe6ee6655120774aa7a92e04d",
+      "graph-step5-matched/lru/chain-2.jsonl": "fcf32b2fb7bb3ce6a54831597ce04abc6fc413de321565c6d1d7601a62550fad",
+      "graph-step5-matched/lru/branch-1.jsonl": "fdea2822c24579cb89678ed17fe08add32371301bb65771147b59000f98b73e6",
+      "graph-step5-matched/lru/branch-2.jsonl": "0a6df74c6bc3fc04e3f3f85ae3490c8bfcf61cc8c3739d9dd99aa2ab001fe3d1",
+      "graph-step5-matched/lru/repeat-1.jsonl": "a87fdf5dfe5b92527873b000a9d618c25881feb3f4a65729f822e6a6e0a5697d",
+      "graph-step5-matched/lru/repeat-2.jsonl": "80c48fff38a98685ef37fb6df8b3e8fd783219390e4ec85418669f9335c9a58a",
+      "graph-step5-matched/lru/wrong-1.jsonl": "a23f27ddbf6ebd0c12e388b14c4605669481f6fd10d1b97d2acfc66b99cf64c5",
+      "graph-step5-matched/lru/wrong-2.jsonl": "6ca9ab8d459d9ab91c5634409209c2e10dc16bb3658e12cc946622d65ede4721",
+      "graph-step5-matched/lfu/chain-1.jsonl": "0812f90a5985ed7ca6ab357a2037faf0979ee6c73142f57f43db0552ea0ff864",
+      "graph-step5-matched/lfu/chain-2.jsonl": "5b1b788498201a69397e4f1b94dd5da70b47c9563e0fd8cfa1f5a526b12e7f00",
+      "graph-step5-matched/lfu/branch-1.jsonl": "7e9e74edffda5ebb0425130515bfae9f0b920c9e619c89ccf6face2048107530",
+      "graph-step5-matched/lfu/branch-2.jsonl": "6d912b71c9c91943785fbe9a75d99205a0e611799770c873d363ea144fb4dc9c",
+      "graph-step5-matched/lfu/repeat-1.jsonl": "395ef415df24288a42ba782410817381cce334500b834f1cec39e1eed0bac7cb",
+      "graph-step5-matched/lfu/repeat-2.jsonl": "b3dac12bd589bf0e4703c6c8c874edb1a342fcfad796acf6291bfa247ad84a47",
+      "graph-step5-matched/lfu/wrong-1.jsonl": "d4009ac45e6340ab114ebe1efbdd18a62bb7e0116bf101bac0afdde32904946e",
+      "graph-step5-matched/lfu/wrong-2.jsonl": "64b22493212f2915cf28a32cb6a8397276b1ee17acb0d458cb2b646e37ae4962",
+      "graph-step5-matched/cost/chain-1.jsonl": "3ab24c0795325c7d798167833c0b84c9b2ecec8409066c5840da19b6cd51b372",
+      "graph-step5-matched/cost/chain-2.jsonl": "abbd1a8abb0a524b9808b655176883d69d1befce3005915e28f013b13a1240c9",
+      "graph-step5-matched/cost/branch-1.jsonl": "dd4367d4c6b71cec4adf888354f8808a619458924a75bfa6805cb4dda45ac20f",
+      "graph-step5-matched/cost/branch-2.jsonl": "5304f32460a9c7cb628c946ddf016897a91738717566f7940f7c8c98cbb52cfe",
+      "graph-step5-matched/cost/repeat-1.jsonl": "aad69887c34e67bb1a9b6932fa5f859eec43c2648d444c3ccf16a420adc9c462",
+      "graph-step5-matched/cost/repeat-2.jsonl": "06fdbe9c8f08f83363b9ca11b732d1cea8661e88eb1587320db2e488ff4d02ea",
+      "graph-step5-matched/cost/wrong-1.jsonl": "1bd7e3948de391351b7d1c4d18ce735a93d7fb7e8770ad9c5289673065eb7162",
+      "graph-step5-matched/cost/wrong-2.jsonl": "cc6665c966e4c222a78a8b49dff5308f48b05655aa7061d1679f22c892d00328",
+      "graph-step5-matched/graph/chain-1.jsonl": "0a6ac9bea9abe2502c6d9163fa829243c64d20398f7561583b1b9d6f5f11ddd3",
+      "graph-step5-matched/graph/chain-2.jsonl": "03a540f8391f88ebf63fbc549f8182572f00754cdaf935279b491206b2e1cb98",
+      "graph-step5-matched/graph/branch-1.jsonl": "425a797cb4c13b76307d1daa41d9464b6be933da95a921bf93132c223f392082",
+      "graph-step5-matched/graph/branch-2.jsonl": "972363fc326d098e3edee3b46461e09e2ec1b97f213a6e7497732fc16ab80275",
+      "graph-step5-matched/graph/repeat-1.jsonl": "2c5a6775446c19eb132e2eb1223405540d4f0ff2713f9afc09399e0223ebcbb2",
+      "graph-step5-matched/graph/repeat-2.jsonl": "04887099b8289ec4b4d2b33e2b14443810fa461d50159282bc59ffd1d10d84ee",
+      "graph-step5-matched/graph/wrong-1.jsonl": "59050f3532b5cb2fbb142d9ec558f16a6335ec575488ab749f8a9544e1cf9c5d",
+      "graph-step5-matched/graph/wrong-2.jsonl": "b73c9b3d829d8a4640d1bb412b419067ca780e1d07e2a0f87392d71b7b458c3c",
+      "graph-step5-matched/graph-prefetch/chain-1.jsonl": "1cc3a241b20df1167c6825ec5f92df946c9d8e03db21f42807cfd1300c0e846f",
+      "graph-step5-matched/graph-prefetch/chain-2.jsonl": "c756542a66939fb98f75ae0a7c1333f57d1d0c548415a8c21a9aa587d3e82a8b",
+      "graph-step5-matched/graph-prefetch/branch-1.jsonl": "b7bafb599115fed5246e19d5852006895bcb927038acc0b8cec16fbf453f75c1",
+      "graph-step5-matched/graph-prefetch/branch-2.jsonl": "459aab1bc5908ab68beab125cf582648086cf8d3bf49f4682eeaa5b58e394330",
+      "graph-step5-matched/graph-prefetch/repeat-1.jsonl": "0447ab1cc3a3cf6d268ac7efc2e156f3cb88ef19b76bf1558ebfc9454c82c25a",
+      "graph-step5-matched/graph-prefetch/repeat-2.jsonl": "27914e7b6c7c6d6643b441d468036d0acd40db7350fb74bfe3962ba40e86db3c",
+      "graph-step5-matched/graph-prefetch/wrong-1.jsonl": "181842d47facdac9ad9ae76a5153b85bcb41ab55510dd5afb8556b09934bc2cd",
+      "graph-step5-matched/graph-prefetch/wrong-2.jsonl": "49cf50dfe8fa0f76045e5d12187bb45484d3a694846e8acecefcc9f5ff24e11b",
+      "graph-step5-matched/oracle/chain-1.jsonl": "35b0f6e7698ebff8d9557ea81f9754bf0b956871c3863921a1ca9dd8b99438dc",
+      "graph-step5-matched/oracle/chain-2.jsonl": "154967d68df6f0ab6ec169282a8a4277d8260b9e5e13afffb4ec822f78717dfc",
+      "graph-step5-matched/oracle/branch-1.jsonl": "e80984b3ad4bfc857c8506e80784b49069f9d23467d1cc4a410ebba916614b56",
+      "graph-step5-matched/oracle/branch-2.jsonl": "4c241073346c589a0587d9343c179097487caa15be81bfad818cf3826938eba6",
+      "graph-step5-matched/oracle/repeat-1.jsonl": "2357160ec42b8c28120d40881efd85a79bff376bd214341001701be4495ce6e7",
+      "graph-step5-matched/oracle/repeat-2.jsonl": "5406686d6a267c29cf83712fffb21ad10daf83e776504a9171287488b7d7d1e4",
+      "graph-step5-matched/oracle/wrong-1.jsonl": "fd45041be176653d8d6260e25dc36976a76fff8652f003f359439d7e1d585b8d",
+      "graph-step5-matched/oracle/wrong-2.jsonl": "f7b21694591bc87c143e294fee0f10f61236a185e5e051d43fba4367769cbc15",
+      "kv-step6-capacity-async/capacity/baseline/model-1-2048.jsonl": "bcd97b599847a6ab4bfc20a4232a314ab6f32cd8820b46940b5aa4cafb3956c0",
+      "kv-step6-capacity-async/capacity/joint/model-1-2048.jsonl": "24a352039412413db99da71a7f7d9f87ebb0b70e6c6b5e05405974fdeef506d6",
+      "kv-step6-capacity-async/capacity/baseline/model-1-8192.jsonl": "656d9cc51dc436f9144f4fbceaaf5b8b345e687bc1c0c261f74a34d531edf7ef",
+      "kv-step6-capacity-async/capacity/joint/model-1-8192.jsonl": "4b72818bffe29263923114eeb00cb1fa5fcfd8b182acbea398786a75e9f47d54",
+      "kv-step6-capacity-async/capacity/baseline/model-1-16384.jsonl": "d3298c15c46cb4f23e529e10f9f149099af3a257f4e8c31effdf5508e9b3c1e7",
+      "kv-step6-capacity-async/capacity/joint/model-1-16384.jsonl": "97f049a989ba764d8971dd1deaa626fc72414a0f721a494c941ad36d9542a8fd",
+      "kv-step6-capacity-async/capacity/baseline/model-1-32768.jsonl": "90c677d76635c8312fe421e63a3b3207a699b8f9b2520a2f8b3ff0e0ef03e5d4",
+      "kv-step6-capacity-async/capacity/joint/model-1-32768.jsonl": "157b0d18fcc44a0ff9544021e362f3f6ebd8eaf6c51046737a30a0f96a1856af",
+      "step8/pytorch-3b.json": "53ab2d3e976c22fb731f783836def03b07ff0c918496719f477180ab422f3f5b",
+      "step8/pytorch-7b.json": "f15dbeeceedcc403638c82b8825067dd1084a886ba39d8917bb88e70464b9c9b",
+      "step8/vllm-3b-bf16.json": "673dec357fe9e78f06456ae4da832829b87ff6ab983fd2219ea5e4bec8eaf83f",
+      "step8/vllm-7b-bf16-offload.json": "0f673cb31dea06037137bf669464ff65764f862dbb464618e5d5e844a3560026",
+      "step8/trtllm-3b-bf16.json": "c43898862d4a9e8d638fa4b25906751c41a48ef74380c2748d3801353333bb1f",
+      "step8/vllm-3b-bf16-cudagraphs-limitation.json": "12110ef744ef85d908d9ec9662bf3726dc6bb4935dc2d5ec570cb6fcab183a2a",
+      "step8/trtllm-application-check.json": "fce2bf00dfd884b655c659d113d1e32895cf0806b11ab4b85b9921f3e1db1fe7",
+      "multi-step3-final/on-demand-access.jsonl": "64a285aff52f8632b236421486015ea8487b3bbe90431f6adebfb949380ed656",
+      "multi-step3-final/lru-access.jsonl": "f3c3f2c9f3dfa90b28990e4d69e9ca5aa8090515ff340cbaeef758739739bc59",
+      "multi-step3-final/lfu-access.jsonl": "c9ec7b827919cec9f0b0e03557f194db2fc610cebe8357f0108ad82c32ae3ef5",
+      "multi-step3-final/cost-access.jsonl": "a640d6dc2123ae000bd4326b863dfafd3a840aeff942dc1f75666299406ed8ef",
+      "offload-final/3b-gpu.jsonl": "b72b54b053c310aa5b1b538197dec853ec5b9e08b5591cbbc159022203a2830d",
+      "offload-final/3b-transfer.jsonl": "1793a50eabd9e59af70adac397fb370c02bbbe315c77d232cf843c0963e8192e"
+    },
+    "selection": "Last record per request index for resumed traces. No new executions. See plotting script.",
+    "scope": "Steps 1–7: Windows RTX 5070. Step 8 compares Windows PyTorch with WSL2 vLLM and TensorRT-LLM PyTorch executor; not an engine-only causal comparison. Individual optimization contributions are not isolated."
+  }
+}
