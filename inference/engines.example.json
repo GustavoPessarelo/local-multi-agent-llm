@@ -15,12 +15,24 @@
       "models": {
         "vllm/Qwen2.5-3B-Instruct": "Qwen2.5-3B-Instruct",
         "vllm/Qwen2.5-7B-Instruct": "Qwen2.5-7B-Instruct"
+      },
+      "tool_calling": "json_envelope",
+      "context_limit": 2048,
+      "tokenizers": {
+        "vllm/Qwen2.5-3B-Instruct": "data/checkpoints/qwen2.5-3b-aa8e725",
+        "vllm/Qwen2.5-7B-Instruct": "data/checkpoints/qwen2.5-7b-a09a354"
       }
     },
     "trtllm": {
       "url": "http://127.0.0.1:1239/v1",
       "models": {
         "trtllm/Qwen2.5-3B-Instruct": "qwen2.5-3b-aa8e725",
+        "trtllm/Qwen2.5-7B-Instruct": "data/checkpoints/qwen2.5-7b-a09a354"
+      },
+      "tool_calling": "json_envelope",
+      "context_limit": 2048,
+      "tokenizers": {
+        "trtllm/Qwen2.5-3B-Instruct": "data/checkpoints/qwen2.5-3b-aa8e725",
         "trtllm/Qwen2.5-7B-Instruct": "data/checkpoints/qwen2.5-7b-a09a354"
       }
     }

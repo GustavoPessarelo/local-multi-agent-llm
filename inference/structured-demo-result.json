@@ -1,0 +1,36 @@
+{
+  "model": "trtllm/Qwen2.5-3B-Instruct",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Use multiply to calculate the total cost of 17 boxes at 23 dollars each. After receiving the tool result, explain the total and the cost of one additional box."
+    }
+  ],
+  "responses": [],
+  "failure_response": {
+    "error": {
+      "message": "Extra data: line 1 column 85 (char 84)",
+      "code": "invalid_tool_output",
+      "native_choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "{\"type\":\"tool_calls\",\"tool_calls\":[{\"name\":\"multiply\",\"arguments\":{\"a\":17,\"b\":23}}]}>{\"type\":\"final\",\"content\":\"The total cost for 17 boxes at 23 dollars each is 391 dollars. The cost of one additional box is 23 dollars.\"}",
+            "reasoning_content": "",
+            "reasoning": null,
+            "tool_calls": []
+          },
+          "logprobs": null,
+          "finish_reason": "stop",
+          "stop_reason": null,
+          "mm_embedding_handle": null,
+          "disaggregated_params": null,
+          "avg_decoded_tokens_per_iter": 1.0
+        }
+      ]
+    }
+  },
+  "status": "blocked",
+  "error": "Server error '502 Bad Gateway' for url 'http://testserver/v1/chat/completions'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/502"
+}

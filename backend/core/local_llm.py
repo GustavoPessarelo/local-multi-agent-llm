@@ -48,7 +48,9 @@ def _inference_headers(run_id, agent_id, successors, on_metrics, graph_id=None, 
     return headers
 
 
-def _chat_payload(model, messages, stream):
+def _chat_payload(model, messages, stream, tools=None, tool_choice="auto"):
+    if tools is not None:
+        return {**_chat_payload(model, messages, stream), "tools": tools, "tool_choice": tool_choice}
     payload = {"model": model, "messages": messages, "stream": stream, "temperature": 0.2}
     if settings.LOCAL_LLM_SEED is not None:
         payload["seed"] = settings.LOCAL_LLM_SEED
@@ -93,13 +95,17 @@ def stream_chat(model: str, messages: list[dict], should_cancel=None, *,
                 yield delta
 
 
-def complete(model: str, messages: list[dict], response_format: dict | None = None) -> str:
-    payload = _chat_payload(model, messages, stream=False)
+def complete(model: str, messages: list[dict], response_format: dict | None = None, *, tools=None, tool_choice="auto"):
+    """Text callers retain strings; tool callers receive the complete structured choice."""
+    payload = _chat_payload(model, messages, stream=False, tools=tools, tool_choice=tool_choice)
     if response_format:
         payload["response_format"] = response_format
     response = httpx.post(f"{base_url()}/chat/completions", json=payload, timeout=120)
     response.raise_for_status()
-    return response.json()["choices"][0]["message"].get("content", "").strip()
+    choice = response.json()["choices"][0]
+    if tools is not None:
+        return _structured_choice(choice, tools, tool_choice)
+    return (choice["message"].get("content") or "").strip()
 
 
 def embed_text(text: str) -> list[float]:
@@ -109,3 +115,79 @@ def embed_text(text: str) -> list[float]:
     response = httpx.post(f"{url}/embeddings", json=payload, timeout=20)
     response.raise_for_status()
     return [float(value) for value in response.json()["data"][0]["embedding"]]
+
+
+def _structured_choice(choice, tools=None, tool_choice="auto"):
+    """Validate complete responses before exposing executable function calls."""
+    message = choice["message"]
+    calls = message.get("tool_calls") or []
+    if choice.get("finish_reason") not in {"stop", "tool_calls"}:
+        raise RuntimeError("Structured response is incomplete: " + str(choice.get("finish_reason")))
+    if bool(calls) != (choice.get("finish_reason") == "tool_calls"):
+        raise RuntimeError("Inconsistent tool_calls finish reason.")
+    ids = set()
+    for call in calls:
+        fn = call.get("function", {})
+        if call.get("type") != "function" or not isinstance(fn.get("name"), str):
+            raise RuntimeError("Invalid function call.")
+        try:
+            arguments = json.loads(fn["arguments"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise RuntimeError("Invalid function arguments.") from exc
+        if not isinstance(arguments, dict):
+            raise RuntimeError("Function arguments must be a JSON object.")
+        if tools is not None and fn["name"] not in {t["function"]["name"] for t in tools}:
+            raise RuntimeError("Unavailable function requested.")
+        if tool_choice == "none" or (isinstance(tool_choice, dict) and fn["name"] != tool_choice["function"]["name"]):
+            raise RuntimeError("Response did not honor tool_choice.")
+        if not call.get("id") or call["id"] in ids:
+            raise RuntimeError("Missing or duplicate tool call ID.")
+        ids.add(call["id"])
+    if not calls and (tool_choice == "required" or isinstance(tool_choice, dict)):
+        raise RuntimeError("Missing required tool calls.")
+    if message.get("role") != "assistant" or (not calls and not isinstance(message.get("content"), str)):
+        raise RuntimeError("Invalid structured assistant message.")
+    return choice
+
+
+def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should_cancel=None,
+                           on_metrics=None, **metadata):
+    """Yield one validated choice after all deltas; never expose partial calls."""
+    payload = _chat_payload(model, messages, True, tools, tool_choice)
+    payload["stream_options"] = {"include_usage": True}
+    headers = _inference_headers(metadata.get("run_id"), metadata.get("agent_id"),
+        metadata.get("successors", ()), on_metrics, metadata.get("graph_id"), False,
+        metadata.get("session_id"), metadata.get("agent_role"))
+    message, calls, finish, usage = {"role": "assistant", "content": None}, {}, None, None
+    if should_cancel and should_cancel():
+        return
+    with httpx.stream("POST", f"{base_url()}/chat/completions", json=payload, headers=headers, timeout=120) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if should_cancel and should_cancel():
+                return
+            if not line.startswith("data: "):
+                continue
+            if line[6:] == "[DONE]":
+                break
+            chunk = json.loads(line[6:])
+            if chunk.get("error"):
+                raise RuntimeError(chunk["error"].get("message", "Local inference failed."))
+            if on_metrics and chunk.get("local_metrics"):
+                on_metrics(chunk["local_metrics"])
+            usage = chunk.get("usage") or usage
+            for choice in chunk.get("choices", []):
+                if choice.get("index", 0) != 0:
+                    raise RuntimeError("Only one structured choice is supported.")
+                finish = choice.get("finish_reason") or finish
+                delta = choice.get("delta", {})
+                if delta.get("content"):
+                    message["content"] = (message["content"] or "") + delta["content"]
+                for call in delta.get("tool_calls", []):
+                    current = calls.setdefault(call["index"], {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    current["id"] += call.get("id", "")
+                    for field in ("name", "arguments"):
+                        current["function"][field] += call.get("function", {}).get(field, "")
+    if calls:
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    yield {**_structured_choice({"index": 0, "message": message, "finish_reason": finish}, tools, tool_choice), "usage": usage}

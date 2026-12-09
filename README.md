@@ -1224,3 +1224,59 @@ data/                banco auxiliar, uploads, usuários e profiling (ignorado)
 - a trilha mostra decisões operacionais e resultados intermediários, não o
   raciocínio interno privado do modelo;
 - não há sandbox de sistema operacional para execução arbitrária de código.
+
+
+## Structured inference interface (architecture Step 1)
+
+`/v1/chat/completions` accepts JSON Schema function definitions in `tools`,
+`tool_choice` (`auto`, `none`, `required`, or a named function), nullable
+assistant content with multiple `tool_calls`, and matched `tool` results.
+Missing/duplicate call IDs and unresolved results are rejected before generation.
+The inference service formats and parses responses; only callers execute tools.
+
+The custom backend uses the tokenizer's Qwen tool template when recognized.
+Other templates use an explicit `tool_calls`/`final` JSON envelope. Admission
+counts the complete rendered token sequence, including schemas and history,
+reserving the requested completion budget. `/v1/models` exposes the custom
+service's effective context limit and tool format. Structured streaming buffers
+calls until fully parsed, with SSE heartbeats and disconnect cancellation;
+ordinary text still streams incrementally. Malformed, incomplete, length-limited,
+and disallowed calls return `invalid_tool_output` (HTTP 502 or an SSE error),
+without executable calls. There is no automatic corrective generation.
+Function arguments must be JSON objects; caller-side execution must additionally
+validate them against the function's schema and permissions.
+
+The gateway keeps native engines and their precision/model selections intact.
+Configure each native engine's `tool_calling` as `native` only when its server
+has the matching parser/template enabled. Otherwise, `json_envelope` uses a
+configured local tokenizer per public model and the engine's `context_limit`;
+these must match the deployed server. The example configuration uses that adapter
+for the existing native launches, which do not enable tool parsers. Unconfigured
+tool support fails explicitly. Native mode delegates rendered-token admission to
+the native server. Native metrics remain limited to what that backend supplies;
+private scheduler controls are not forwarded. The gateway does not substitute
+another model or engine.
+
+Django callers can use `complete(..., tools=..., tool_choice=...)` for a complete
+choice dictionary, or `stream_structured_chat(...)` for one reconstructed,
+validated choice after streaming ends. Calls without `tools` retain the existing
+text return contract. Tools are never executed in these client methods.
+
+Run one bounded real exchange with an already-running local model:
+
+```powershell
+.\.venv-inference\Scripts\python.exe -m inference.demo_structured --model trtllm/Qwen2.5-3B-Instruct
+```
+
+The caller implements integer multiplication and returns the actual product as a
+matched tool message before requesting a final answer. Its transcript is saved to
+`data/inference/structured-demo.json`, including failures.
+
+The Step 1 attempt on the existing TensorRT-LLM Qwen2.5-3B endpoint was **blocked**:
+the model emitted a tool-call envelope followed by an invented final envelope in
+the same generation. Strict parsing rejected the extra JSON data; no function was
+executed and the four-stage real exchange did not complete. The final bounded
+attempt is preserved in `inference/structured-demo-result.json`. This is a model
+protocol-compliance limitation, separate from the previously queued application
+worker smoke test. No inference benchmarks were repeated. Steps 2 and 3 remain
+unimplemented.

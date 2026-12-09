@@ -1,0 +1,179 @@
+"""Formatting and parsing only: this module never executes a function."""
+import json
+import re
+from copy import deepcopy
+from uuid import uuid4
+
+
+class StructuredOutputError(ValueError):
+    pass
+
+
+def validate_request(messages, tools, choice):
+    names = []
+    for tool in tools:
+        fn = tool.get("function", {})
+        if not isinstance(fn, dict) or tool.get("type") != "function" or not isinstance(fn.get("name"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", fn["name"]):
+            raise ValueError("Tools require a function with a valid name.")
+        if not isinstance(fn.get("parameters", {}), dict):
+            raise ValueError("Function parameters must be a JSON Schema object.")
+        names.append(fn["name"])
+    if len(set(names)) != len(names):
+        raise ValueError("Function names must be unique.")
+    if isinstance(choice, dict):
+        if choice.get("type") != "function" or not isinstance(choice.get("function"), dict) or choice["function"].get("name") not in names:
+            raise ValueError("tool_choice must select an available function.")
+    elif choice not in ("auto", "none", "required"):
+        raise ValueError("Unsupported tool_choice.")
+    if not tools and choice not in ("auto", "none"):
+        raise ValueError("tool_choice requires tools.")
+    pending, seen = set(), set()
+    for message in messages:
+        role = message["role"]
+        if role == "tool":
+            if message.get("tool_calls"):
+                raise ValueError("Tool result messages cannot contain tool_calls.")
+            call_id = message.get("tool_call_id")
+            if call_id not in pending or not isinstance(message.get("content"), str):
+                raise ValueError("Tool results must match an unresolved tool_call_id and contain text.")
+            pending.remove(call_id)
+            continue
+        if pending:
+            raise ValueError("Return all tool results before continuing the conversation.")
+        calls = message.get("tool_calls") or []
+        if calls and role != "assistant":
+            raise ValueError("Only assistant messages may contain tool_calls.")
+        if message.get("tool_call_id"):
+            raise ValueError("Only tool messages may contain tool_call_id.")
+        if message.get("content") is None and not (role == "assistant" and calls):
+            raise ValueError("Nullable content requires assistant tool_calls.")
+        for call in calls:
+            if not isinstance(call, dict):
+                raise ValueError("Expected a function call object.")
+            if (call.get("type") != "function" or not isinstance(call.get("function"), dict)
+                    or not isinstance(call["function"].get("arguments"), str)):
+                raise ValueError("Assistant tool_calls require function arguments as a JSON string.")
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or not call_id or call_id in seen:
+                raise ValueError("Tool call IDs must be nonempty and unique.")
+            validate_call(call)
+            pending.add(call_id)
+            seen.add(call_id)
+    if pending:
+        raise ValueError("Missing tool results.")
+
+
+def validate_call(call):
+    if not isinstance(call, dict) or call.get("type", "function") != "function":
+        raise ValueError("Expected a function call.")
+    fn = call.get("function", call)
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+        raise ValueError("Function name is required.")
+    args = fn.get("arguments")
+    if isinstance(args, str):
+        args = json.loads(args)
+    if not isinstance(args, dict):
+        raise ValueError("Function arguments must be a complete JSON object.")
+    return fn["name"], args
+
+
+def tokenizer_for(target):
+    return getattr(target, "tokenizer", None) or getattr(getattr(target, "entry", None), "tokenizer", None)
+
+
+def mode_for(target):
+    tokenizer = tokenizer_for(target)
+    if tokenizer:
+        try:
+            template = tokenizer.get_chat_template(tools=[{"type": "function", "function": {"name": "probe"}}])
+        except ValueError:
+            return "json_envelope"
+        if "<tool_call>" in template and "tools" in template:
+            return "qwen_tool_call"
+    return "json_envelope"
+
+
+def encode(target, messages, tools, choice):
+    mode = mode_for(target)
+    messages = deepcopy(messages)
+    for message in messages:
+        if message["role"] == "developer":
+            message["role"] = "system"
+    instruction = ""
+    if mode == "qwen_tool_call":
+        for message in messages:
+            for call in message.get("tool_calls", []):
+                call["function"]["arguments"] = json.loads(call["function"]["arguments"])
+    else:
+        instruction = ('Respond only with one JSON object: {"type":"tool_calls","tool_calls":'
+                       '[{"name":"function_name","arguments":{}}]} or '
+                       '{"type":"final","content":"your substantive answer"}. '
+                       'After requesting tools, stop and wait for their actual results. Never invent tool results. '
+                       'Available functions (JSON Schema): ' + json.dumps(tools) + '. ')
+        for message in messages:
+            if message["role"] == "tool":
+                message["content"] = json.dumps({"tool_call_id": message["tool_call_id"], "result": message["content"]})
+                message["role"] = "user"
+            elif message.get("tool_calls"):
+                message["content"] = json.dumps({"type": "tool_calls", "content": message.get("content"),
+                                                  "tool_calls": message["tool_calls"]})
+    instruction += ("Do not call any function. Produce a final answer." if choice == "none" else
+                    "You must call " + choice["function"]["name"] + "." if isinstance(choice, dict) else
+                    "You must call at least one available function." if choice == "required" else "")
+    if instruction:
+        messages.insert(0, {"role": "system", "content": instruction})
+    if mode == "qwen_tool_call":
+        prompt = tokenizer_for(target).apply_chat_template(messages, tools=tools, tokenize=True, add_generation_prompt=True)
+    else:
+        prompt = target.encode(messages)
+    return prompt, mode
+
+
+def parse(text, finish, mode, tools, choice):
+    """Fail closed, including on length/stop truncation. No speculative calls."""
+    try:
+        if finish != "stop":
+            raise ValueError(f"Structured generation ended with {finish}; no calls are executable.")
+        content, calls = None, []
+        if mode == "qwen_tool_call":
+            if "<tool_call" in text or "</tool_call" in text:
+                parts = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.S)
+                remainder = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S).strip()
+                if not parts or "<tool_call" in remainder or "</tool_call" in remainder:
+                    raise ValueError("Incomplete native tool call.")
+                calls = [json.loads(part) for part in parts]
+                content = remainder or None
+            else:
+                content = text.strip()
+        else:
+            # Some instruct models wrap a JSON response in a single code fence.
+            # Accept only a fence enclosing the entire envelope, never prose extraction.
+            fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n```\s*", text, re.S)
+            envelope = json.loads(fenced.group(1) if fenced else text)
+            if envelope.get("type") == "final" and isinstance(envelope.get("content"), str):
+                content = envelope["content"]
+            elif envelope.get("type") == "tool_calls" and isinstance(envelope.get("tool_calls"), list):
+                calls = envelope["tool_calls"]
+                if not calls:
+                    raise ValueError("Empty tool_calls.")
+            else:
+                raise ValueError("Expected final or tool_calls JSON envelope.")
+        normalized = []
+        for call in calls:
+            name, args = validate_call(call)
+            if name not in {t["function"]["name"] for t in tools} or choice == "none":
+                raise ValueError("Model requested an unavailable function.")
+            if isinstance(choice, dict) and name != choice["function"]["name"]:
+                raise ValueError("Model did not honor the selected function.")
+            normalized.append({"id": "call_" + uuid4().hex, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
+        if not normalized and (choice == "required" or isinstance(choice, dict)):
+            raise ValueError("Model did not produce the required function call.")
+        if not normalized and not content:
+            raise ValueError("Empty structured answer.")
+        message = {"role": "assistant", "content": content}
+        if normalized:
+            message["tool_calls"] = normalized
+        return message, "tool_calls" if normalized else "stop"
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise StructuredOutputError(str(exc)) from exc
