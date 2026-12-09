@@ -205,9 +205,31 @@ def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should
     yield {**_structured_choice({"index": 0, "message": message, "finish_reason": finish}, tools, tool_choice), "usage": usage}
 
 
+def ensure_model_backend(model, *, on_status=None, should_cancel=None):
+    """Wait with progress/cancellation; standalone OpenAI servers need no manager."""
+    with httpx.stream("POST", f"{base_url()}/backends/ensure", json={"model": model}, timeout=660) as response:
+        if response.status_code in {404, 405}:
+            return
+        response.raise_for_status()
+        ready = False
+        for line in response.iter_lines():
+            if should_cancel:
+                should_cancel()
+            if not line.startswith("data: "):
+                continue
+            status = json.loads(line[6:])
+            if on_status:
+                on_status(status)
+            if status.get("state") == "error":
+                raise RuntimeError(status["message"])
+            ready |= status.get("state") == "ready"
+        if not ready:
+            raise RuntimeError("Backend readiness stream ended before the model was ready.")
+
+
 def count_chat_tokens(model, messages, *, tools, tool_choice="auto"):
     response = httpx.post(f"{base_url()}/chat/tokenize", json={"model": model, "messages": messages,
-        "tools": tools, "tool_choice": tool_choice}, timeout=30)
+        "tools": tools, "tool_choice": tool_choice}, timeout=660)
     response.raise_for_status()
     counts = response.json()
     if type(counts.get("prompt_tokens")) is not int or type(counts.get("context_limit")) is not int:

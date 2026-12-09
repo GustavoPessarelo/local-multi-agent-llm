@@ -1081,9 +1081,18 @@ The local gateway (`python -m inference.gateway`) keeps `/v1/models` and
 loopback engine endpoints and public-to-native model IDs in
 `inference/engines.example.json`. The existing conversation and per-agent model
 selectors expose `pytorch/…`, `vllm/…` and `trtllm/…` choices. Original Qwen IDs
-remain PyTorch aliases. Unavailable engines return 503; precision/backend never
-changes silently. `/health` lists engine readiness. Start only one GPU engine
-at a time for comparisons; the gateway does not load models or schedule agents.
+remain PyTorch aliases. With `managed: true`, the gateway reuses a ready engine
+or stops project-owned engine processes (including native workers) before
+starting the requested engine. Requests hold lifecycle leases through response
+completion, so switching waits for active inference and preserves same-engine
+batching. `/v1/backends/ensure` streams startup progress into the application's
+execution trace before tokenization. `/health` includes lifecycle status.
+The manager reuses the Windows optimized registry/KV launch configuration and
+the existing `~/venvs/vllm` and `~/venvs/trtllm` environments in Ubuntu-24.04.
+Logs are in `.logs/managed-ENGINE.log`. Startup waits up to 600 seconds; failed
+startup reports its error and cleans up workers. TensorRT-LLM 7B still requires
+a validated launch configuration. Set `managed: false` for externally managed
+services. Backend and precision are never silently substituted.
 
 Keep the Windows `.venv-inference` unchanged. The successful manual vLLM
 installation uses **Ubuntu 24.04 on WSL2, Python 3.12**, a **user-owned virtual

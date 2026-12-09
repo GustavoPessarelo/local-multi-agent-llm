@@ -16,6 +16,7 @@ import uvicorn
 
 from . import structured
 from .server import ChatRequest, ChatStream
+from .lifecycle import BackendManager, BackendLeaseMiddleware
 
 
 def normalize_choice(choice, tools, tool_choice):
@@ -64,10 +65,54 @@ def create_gateway(config, transport=None):
         async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=3), transport=transport,
                                      trust_env=False) as client:
             app.state.client = client
-            yield
+            app.state.backends = BackendManager(engines, client)
+            if config.get("managed"):
+                app.state.backends.claim()
+            try:
+                yield
+            finally:
+                if config.get("managed"):
+                    app.state.backends.close()
 
     app = FastAPI(lifespan=lifespan)
+    app.state.routes = routes
+    if config.get("managed"):
+        app.add_middleware(BackendLeaseMiddleware)
     agent_slot = anyio.Lock()
+
+    @app.post("/v1/backends/ensure")
+    async def ensure_backend(request: Request):
+        body = await request.json()
+        route = routes.get(body.get("model"))
+        if not route:
+            return JSONResponse({"error": {"message": "Unknown model."}}, status_code=404)
+
+        async def frames():
+            sender, receiver = anyio.create_memory_object_stream(8)
+            async def prepare():
+                async with sender:
+                    try:
+                        if config.get("managed"):
+                            async with app.state.backends.use(*route, emit=sender.send):
+                                pass
+                        else:
+                            await sender.send({"state": "ready", "message": "External backend selected."})
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        await sender.send({"state": "error", "message": str(exc) or "Backend startup timed out."})
+            async with anyio.create_task_group() as group:
+                group.start_soon(prepare)
+                async with receiver:
+                    while True:
+                        with anyio.move_on_after(1) as heartbeat:
+                            try:
+                                payload = await receiver.receive()
+                            except anyio.EndOfStream:
+                                break
+                            yield "data: " + json.dumps(payload) + "\n\n"
+                        if heartbeat.cancel_called:
+                            yield ": keep-alive\n\n"
+        return StreamingResponse(frames(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     async def render_fallback(spec, public, body):
         from transformers import AutoTokenizer
@@ -117,12 +162,12 @@ def create_gateway(config, transport=None):
                 status[engine] = "ready" if response.is_success else "unavailable"
             except httpx.HTTPError:
                 status[engine] = "unavailable"
-        return {"status": "ready" if "ready" in status.values() else "unavailable", "engines": status}
+        return {"status": "ready" if "ready" in status.values() else "unavailable", "engines": status,
+                "lifecycle": app.state.backends.states}
 
     @app.get("/v1/models")
     async def models():
-        # Configured choices stay visible when an engine is stopped. Selecting
-        # one returns an explicit 503, never a silent change of engine/precision.
+        # Configured choices remain visible; managed engines start on demand.
         return {"object": "list", "data": [{"id": public, "object": "model", "created": 0,
             "owned_by": engine, "backend": engine, "precision": engines[engine].get("precision", "backend default"),
             "context_limit": engines[engine].get("context_limit"),

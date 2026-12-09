@@ -217,6 +217,8 @@ class AgentSession:
         return hints
 
     def admit(self, frame, definitions, choice, maximum):
+        local_llm.ensure_model_backend(frame["model"], should_cancel=self.check_cancel,
+            on_status=lambda status: self.emit("backend_status", frame, **status))
         # Recount the actual rendered template after every compaction. Retain
         # complete protocol pairs; full originals remain in durable artifacts.
         for _ in range(32):

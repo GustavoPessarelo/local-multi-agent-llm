@@ -1,4 +1,5 @@
 {
+  "managed": true,
   "engines": {
     "pytorch": {
       "url": "http://127.0.0.1:1237/v1",

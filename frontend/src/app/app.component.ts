@@ -404,6 +404,7 @@ export class AppComponent implements OnInit, OnDestroy {
     }
     if (type === 'run_started') { this.generationStatus = 'Execução iniciada no modelo local.'; if (this.currentRun) this.currentRun.status = 'running'; }
     if (type === 'agent_started') this.generationStatus = (typeof event.message === 'string' ? event.message : `${event.agentName} trabalhando…`);
+    if (type === 'backend_status' && typeof event.message === 'string') this.generationStatus = event.message;
     if (type === 'delegated') this.generationStatus = (typeof event.message === 'string' ? event.message : `${event.fromAgentId} → ${event.toAgentId}`);
     if (type === 'delta') {
       this.generationStatus = '';

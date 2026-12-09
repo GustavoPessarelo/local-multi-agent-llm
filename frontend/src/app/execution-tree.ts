@@ -43,7 +43,7 @@ export function buildExecutionTree(events: RunEvent[]): Invocation[] {
     else if (event.type === 'tool_approval_required') node.status = 'awaiting_approval';
     else if (event.type === 'agent_resumed' || event.type === 'tool_result') node.status = 'running';
     if (['tool_result', 'tool_approval_required', 'agent_resumed', 'agent_completed', 'agent_cancelled',
-         'inference_protocol_error', 'context_compacted'].includes(event.type)) {
+         'inference_protocol_error', 'context_compacted', 'backend_status'].includes(event.type)) {
       node.entries.push({key: String(event.id), event});
     }
   }
