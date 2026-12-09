@@ -101,13 +101,13 @@ class ApiWorkflowTests(TestCase):
         self.assertEqual(saved.status_code, 201)
         self.assertEqual(saved.json()["version"]["graph"]["nodes"][0]["model"], "router-small")
 
-    def test_demo_seed_creates_four_idempotent_flows(self):
+    def test_demo_seed_creates_five_idempotent_flows(self):
         call_command("seed_demo_flow", verbosity=0)
         call_command("seed_demo_flow", verbosity=0)
         project = Project.objects.get(name="Exemplo multiagente")
-        self.assertEqual(project.flows.count(), 4)
-        self.assertEqual(FlowVersion.objects.filter(flow__project=project).count(), 4)
-        self.assertEqual(project.conversations.count(), 4)
+        self.assertEqual(project.flows.count(), 5)
+        self.assertEqual(FlowVersion.objects.filter(flow__project=project).count(), 5)
+        self.assertEqual(project.conversations.count(), 5)
 
     def test_agent_graph_requires_root_and_rejects_cycle(self):
         graph = {"rootId": "a", "nodes": [{"id": "a", "name": "A", "systemPrompt": "A", "x": 0, "y": 0}, {"id": "b", "name": "B", "systemPrompt": "B", "x": 1, "y": 1}], "edges": [{"id": "1", "source": "a", "target": "b"}]}

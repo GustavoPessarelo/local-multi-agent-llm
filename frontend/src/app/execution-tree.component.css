@@ -1,0 +1,20 @@
+:host { display: block; min-width: 0; font-size: 12px; }
+.invocation { border: 1px solid #30453f; border-radius: 10px; margin: 8px 0; background: #111c1a; }
+.invocation summary { cursor: pointer; padding: 11px; overflow-wrap: anywhere; }
+.invocation summary strong { margin-right: 10px; }
+.status { color: #b7cebd; font-size: 10px; border: 1px solid #40564b; border-radius: 8px; padding: 2px 6px; margin-right: 8px; }
+.status[data-status="failed"], .status[data-status="budget_exhausted"] { color: #ffafb4; border-color: #80484e; }
+.status[data-status="running"] { color: #86e9c5; }
+.status[data-status="awaiting_approval"] { color: #f2cf86; }
+.invocation-body { padding: 0 12px 12px; min-width: 0; }
+.model-info { color: #8aa398; font-size: 10px; overflow-wrap: anywhere; }
+.model-info span { float: right; }
+.task { white-space: pre-wrap; color: #cbd8d3; }
+.task b, .specialist-answer > b { display: block; font-size: 10px; color: #a4bfaf; margin-bottom: 5px; }
+.entry { border-left: 2px solid #3e6553; padding: 7px 10px; margin: 5px 0; background: #0e1715; }
+.entry > small { color: #839c90; font-size: 9px; }
+.entry details summary { padding: 5px 0; }
+.entry p { margin: 6px 0; }
+.entry pre { margin: 5px 0; padding: 8px; background: #080f0d; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 monospace; }
+.error { border-left-color: #d57f85; }
+.error-text { color: #ffb3b8; }

@@ -49,6 +49,7 @@ class AgentSession:
             "llm_calls": settings.AGENT_MAX_LLM_CALLS})
         self.event_field = "events" if isinstance(run, ChatRun) else "trace"
         self.current_field = "current_agent" if isinstance(run, ChatRun) else "current_node"
+        self.model_catalog = None
 
     def save(self):
         self.run.agent_state = self.state
@@ -82,10 +83,19 @@ class AgentSession:
 
     def create_frame(self, agent_id, task, parent):
         node = self.nodes[agent_id]
+        model = node.get("model") or self.default_model
+        backend, precision = node.get("backend", ""), "backend default"
+        if backend:
+            if self.model_catalog is None:
+                self.model_catalog = local_llm.list_models().get("data", [])
+            info = next((m for m in self.model_catalog if m["id"] == model), None)
+            if not info or (info.get("backend") or info.get("owned_by")) != backend:
+                raise ValueError(f"Model {model!r} is not configured on backend {backend!r}. Select a matching public model ID.")
+            precision = info.get("precision") or precision
         frame = {"id": uuid4().hex, "agent_id": agent_id, "parent_id": parent["id"] if parent else None,
                  "depth": parent["depth"] + 1 if parent else 0, "task": task, "iterations": 0,
                  "status": "running", "pending_calls": [], "next_call": 0, "children": {},
-                 "tool_invocations": {}, "model": node.get("model") or self.default_model,
+                 "tool_invocations": {}, "model": model, "backend": backend or "model route", "precision": precision,
                  "started_at": timezone.now().isoformat(), "messages": [], "results": []}
         self.state["frames"][frame["id"]] = frame
         if not parent:
@@ -102,8 +112,9 @@ class AgentSession:
                   "Do not use the old DELEGATE/FINAL text protocol, even if older instructions mention it. "
                   "When a child returns, examine its actual answer, revise or call other authorized agents if useful, "
                   "then answer your caller. Never invent tool results. Only the root publishes the user answer.")
-        messages = [{"role": "system", "content": system}, {"role": "user", "content":
-            f"Original user objective:\n{self.objective}\n\nYour current task:\n{frame['task']}"}]
+        task_content = (f"User objective and current task:\n{self.objective}" if frame["task"] == self.objective else
+                        f"Original user objective:\n{self.objective}\n\nYour current task:\n{frame['task']}")
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": task_content}]
         # Optional context is kept separate so it can be compacted without
         # changing the objective/task or breaking assistant/tool message pairs.
         context = []
@@ -216,16 +227,17 @@ class AgentSession:
                 return
             candidates = [i for i, m in enumerate(frame["messages"]) if
                           (i in frame.get("optional_context", []) or m["role"] == "tool")
-                          and len(m.get("content") or "") > 160]
+                          and len(m.get("content") or "") > 80]
             if not candidates:
                 raise ValueError("Original objective, current task and complete tool pairs exceed the rendered context budget.")
             index = max(candidates, key=lambda i: len(frame["messages"][i]["content"]))
             message = frame["messages"][index]
-            reference = f"invocation:{frame['id']}:message:{index}"
+            references = frame.setdefault("context_references", {})
+            reference = references.setdefault(str(index), f"ctx{len(self.state['artifacts']) + 1}")
             self.state["artifacts"].setdefault(reference, message["content"])
             original = self.state["artifacts"][reference]
-            size = max(0, len(message["content"]) // 2 - 120)
-            message["content"] = original[:size] + f"\n[Context shortened to fit rendered token budget. Full persisted result: {reference}]"
+            size = max(0, len(message["content"]) // 2 - 45)
+            message["content"] = original[:size] + f"\n[Shortened for context; full persisted result: {reference}]"
             self.emit("context_compacted", frame, reference=reference, promptTokens=counts["prompt_tokens"])
             self.save()
         raise ValueError("Unable to admit context within the configured model token limit.")
@@ -243,6 +255,7 @@ def run_agent(agent, task, session, parent=None, invocation_id=None):
         if not frame["messages"]:
             frame["messages"] = session.build_messages(frame)
             session.emit("agent_started", frame, model=frame["model"], objective=task,
+                         backend=frame.get("backend"), precision=frame.get("precision"),
                          instruction=session.nodes[agent].get("systemPrompt", ""), status="running")
             session.save()
         registry = session.registry(frame)

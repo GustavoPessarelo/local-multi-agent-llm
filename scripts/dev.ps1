@@ -21,15 +21,31 @@ if (-not (Test-Path -LiteralPath $usersCsv)) {
 }
 
 & $pythonExe $managePy migrate --noinput
+if ($LASTEXITCODE -ne 0) { throw "Django migrations failed." }
 & $pythonExe $managePy seed_demo_flow
+if ($LASTEXITCODE -ne 0) { throw "Demo playbook initialization failed." }
 
-Start-Process -FilePath $pythonExe -ArgumentList @("backend\manage.py", "run_agent_worker") -WorkingDirectory $projectRoot -WindowStyle Hidden
+$logRoot = Join-Path $projectRoot ".logs"
+New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
+$workerReady = $false
+try { $workerReady = (Invoke-RestMethod "http://127.0.0.1:8000/api/health" -TimeoutSec 2).worker.active -eq $true } catch {}
+if (-not $workerReady) {
+    Start-Process -FilePath $pythonExe -ArgumentList @("-u", "backend\manage.py", "run_agent_worker") -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logRoot "agent-worker.out.log") -RedirectStandardError (Join-Path $logRoot "agent-worker.err.log")
+}
 
 $backendReady = $false
 try { $backendReady = (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8000/api/health" -TimeoutSec 2).StatusCode -eq 200 } catch {}
 if (-not $backendReady) {
     Start-Process -FilePath $pythonExe -ArgumentList @("backend\manage.py", "runserver", "127.0.0.1:8000", "--noreload") -WorkingDirectory $projectRoot -WindowStyle Hidden
 }
+
+$workerReady = $false
+for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    try { $workerReady = (Invoke-RestMethod "http://127.0.0.1:8000/api/health" -TimeoutSec 2).worker.active -eq $true } catch {}
+    if ($workerReady) { break }
+    Start-Sleep -Milliseconds 250
+}
+if (-not $workerReady) { throw "The worker is not consuming the queue. See .logs/agent-worker.err.log and restart the Django server if it predates this version." }
 
 $frontendReady = $false
 try { $frontendReady = (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:4200" -TimeoutSec 2).StatusCode -eq 200 } catch {}

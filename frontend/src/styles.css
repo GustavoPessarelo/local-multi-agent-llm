@@ -1,1 +1,14 @@
 html, body { height: 100%; margin: 0; background: #101416; } * { box-sizing: border-box; } button, input, textarea, select { font: inherit; }
+
+.markdown { font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.markdown p { margin: .5em 0 .9em; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4 { line-height: 1.3; margin: 1em 0 .5em; }
+.markdown h1 { font-size: 1.6em; } .markdown h2 { font-size: 1.35em; } .markdown h3 { font-size: 1.15em; }
+.markdown pre { padding: 14px; border: 1px solid #32493f; border-radius: 8px; background: #080e0c; overflow-x: auto; white-space: pre; }
+.markdown code { font-family: Consolas, monospace; font-size: .9em; }
+.markdown :not(pre) > code { padding: 2px 5px; background: #142920; border-radius: 4px; }
+.markdown blockquote { border-left: 3px solid #648d75; padding-left: 14px; margin-left: 0; color: #afc5b6; }
+.markdown table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+.markdown th, .markdown td { border: 1px solid #35493e; padding: 7px 10px; text-align: left; }
+.markdown a { color: #8be0b6; } .markdown img { max-width: 100%; }
+.markdown ul, .markdown ol { padding-left: 24px; }

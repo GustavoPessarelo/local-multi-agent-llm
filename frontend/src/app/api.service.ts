@@ -7,19 +7,27 @@ export type Conversation = { id: number; title: string; createdAt: string; updat
 export type ChatMessage = { id?: number; role: 'user' | 'assistant' | 'tool'; content: string; metadata?: Record<string, unknown> };
 export type Resource = { id: number; name: string; sizeBytes: number; preview: string };
 export type Tool = { name: string; displayName: string; description: string; inputSchema: Record<string, string>; requiresApproval: boolean; version: string };
-export type FlowNode = { id: string; name: string; x: number; y: number; systemPrompt: string; model?: string; precisionRole?: string };
+export type FlowNode = { id: string; name: string; x: number; y: number; systemPrompt: string; model?: string; backend?: string; description?: string; temperature?: number; maxTokens?: number | null; tools?: string[]; memory?: string[]; precisionRole?: string };
 export type FlowEdge = { id: string; source: string; target: string };
 export type FlowGraph = { rootId: string; nodes: FlowNode[]; edges: FlowEdge[] };
 export type Flow = { id: number; name: string; description: string; activeVersion: number; updatedAt: string; graph?: FlowGraph };
 export type FlowTemplate = { key: string; name: string; description: string; graph: FlowGraph };
 export type TraceAgent = { id: string; name: string };
+export type ToolCall = {id: string; type: string; function: {name: string; arguments: string}};
+export type ModelInfo = {id: string; owned_by?: string; backend?: string; precision?: string};
 export type RunEvent = {
-  id: number; type: string; at: string; content?: string; message?: string; error?: string;
-  agentId?: string; agentName?: string; fromAgentName?: string; toAgentName?: string;
-  targetAgentId?: string | null; targetAgentName?: string | null; depth?: number; decision?: 'delegate' | 'final'; delegated?: boolean;
-  objective?: string; instruction?: string; contextPreview?: string; memoryPreview?: string; result?: string; rawProtocol?: string;
-  availableDelegations?: TraceAgent[]; durationMs?: number; invocationId?: number; tool?: string | null;
-  arguments?: Record<string, unknown>; resultPreview?: string; model?: string;
+  id: number; type: string; at: string; runId?: number; runType?: string;
+  invocationId?: string | number; parentInvocationId?: string | null; childInvocationId?: string;
+  agentId?: string; agentName?: string; nodeId?: string; depth?: number; status?: string;
+  content?: string; message?: string | {role: string; content: string | null; tool_calls?: ToolCall[]};
+  task?: string; objective?: string; instruction?: string; error?: string; result?: unknown;
+  tool?: string | null; toolCallId?: string; toolInvocationId?: number; arguments?: Record<string, unknown>;
+  model?: string; backend?: string; precision?: string; durationMs?: number;
+  metrics?: {model?: {checkpoint?: string; precision?: string}; precision_selection?: {selected_variant?: string}};
+  finishReason?: string; childStatus?: string; fromAgentName?: string; toAgentName?: string;
+  fromAgentId?: string; toAgentId?: string; decision?: string; delegated?: boolean;
+  targetAgentName?: string | null; targetAgentId?: string | null; availableDelegations?: TraceAgent[];
+  contextPreview?: string; memoryPreview?: string; rawProtocol?: string; resultPreview?: string;
 };
 export type ChatRun = {
   id: number; conversationId: number; flowId: number | null; flowName: string | null; flowVersion: number | null;
@@ -44,13 +52,13 @@ export class ApiService {
   createConversation(projectId: number) { return firstValueFrom(this.http.post<{conversation: Conversation}>(`/api/projects/${projectId}/conversations`, {})); }
   renameConversation(id: number, title: string) { return firstValueFrom(this.http.patch<{conversation: Conversation}>(`/api/conversations/${id}`, { title })); }
   deleteConversation(id: number) { return firstValueFrom(this.http.delete(`/api/conversations/${id}`)); }
-  messages(id: number) { return firstValueFrom(this.http.get<{messages: ChatMessage[]}>(`/api/conversations/${id}/messages`)); }
+  messages(id: number) { return firstValueFrom(this.http.get<{messages: ChatMessage[]; latestRun?: ChatRun | null}>(`/api/conversations/${id}/messages`)); }
   startChat(id: number, body: {content: string; model: string; enabled_tools: string[]; flow_id: number | null; profiling_enabled: boolean}) { return firstValueFrom(this.http.post<{run: ChatRun}>(`/api/conversations/${id}/messages`, body)); }
   chatRun(id: number, after = 0) { return firstValueFrom(this.http.get<{run: ChatRun}>(`/api/chat-runs/${id}?after=${after}`)); }
   cancelChat(id: number) { return firstValueFrom(this.http.post<{run: ChatRun}>(`/api/chat-runs/${id}/cancel`, {})); }
   resources(projectId: number) { return firstValueFrom(this.http.get<{resources: Resource[]}>(`/api/projects/${projectId}/resources`)); }
   tools() { return firstValueFrom(this.http.get<{tools: Tool[]}>('/api/tools')); }
-  models() { return firstValueFrom(this.http.get<{data: Array<{id: string}>}>('/api/models')); }
+  models() { return firstValueFrom(this.http.get<{data: ModelInfo[]}>('/api/models')); }
   async upload(projectId: number, file: File) { const body = new FormData(); body.append('file', file); return firstValueFrom(this.http.post<{resource: Resource}>(`/api/projects/${projectId}/resources`, body)); }
   invoke(projectId: number, conversationId: number | null, tool: string, arguments_: Record<string, unknown>) { return firstValueFrom(this.http.post<{invocation: {id: number}}>(`/api/projects/${projectId}/tools/invocations`, {tool, conversationId, arguments: arguments_})); }
   approve(id: number) { return firstValueFrom(this.http.post<{invocation: {result: unknown}; assistant: ChatMessage | null; chatRunId?: number}>(`/api/tool-invocations/${id}/approve`, {})); }

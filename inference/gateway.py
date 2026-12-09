@@ -124,7 +124,8 @@ def create_gateway(config, transport=None):
         # Configured choices stay visible when an engine is stopped. Selecting
         # one returns an explicit 503, never a silent change of engine/precision.
         return {"object": "list", "data": [{"id": public, "object": "model", "created": 0,
-            "owned_by": engine, "context_limit": engines[engine].get("context_limit"),
+            "owned_by": engine, "backend": engine, "precision": engines[engine].get("precision", "backend default"),
+            "context_limit": engines[engine].get("context_limit"),
             "capabilities": {"tool_calling": "upstream" if engine == "pytorch" else engines[engine].get("tool_calling", "unsupported"),
                              "context_admission": "upstream" if engines[engine].get("tool_calling") != "json_envelope" else "rendered_tokens",
                              "structured_streaming": "buffered"}}

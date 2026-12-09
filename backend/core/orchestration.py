@@ -11,6 +11,26 @@ from django.utils import timezone
 from .models import FlowRun, MemoryEntry, Message
 
 
+def collaborative_graph():
+    """Editable permissions, with no required call count or reviewer stage."""
+    return validate_graph({"rootId": "root", "nodes": [
+        {"id": "root", "name": "Root", "x": 70, "y": 220,
+         "description": "Coordinates the task and synthesizes actual specialist contributions.",
+         "systemPrompt": "Understand the user's objective. Use call_agent to request useful specialist contributions when needed. Read returned answers before deciding what to do next; request revisions when necessary. You may also answer directly. Publish a substantive synthesis based on actual results. Choose the sequence yourself."},
+        {"id": "analyst", "name": "Analyst", "x": 390, "y": 45,
+         "description": "Analyzes requirements, evidence, assumptions and calculations.",
+         "systemPrompt": "Investigate your caller's question. Separate facts, assumptions and missing information. Explain your findings concisely. Use authorized specialists when useful, then return your answer to the caller."},
+        {"id": "implementer", "name": "Implementer", "x": 390, "y": 380,
+         "description": "Develops concrete solutions, procedures, examples and code.",
+         "systemPrompt": "Develop a practical solution to the delegated task using the supplied findings. Explain decisions and limits. You may ask authorized specialists for help. Return the solution to your caller; do not claim unperformed execution."},
+        {"id": "reviewer", "name": "Reviewer", "x": 750, "y": 220,
+         "description": "Checks a supplied answer for mistakes, omissions and unsupported claims.",
+         "systemPrompt": "Review the delegated material against its objective. Identify specific errors, verify calculations where possible and propose corrections. Return findings to your caller. You are an optional specialist, not a required final stage."},
+    ], "edges": [{"id": f"{a}-{b}", "source": a, "target": b} for a, b in [
+        ("root", "analyst"), ("root", "implementer"), ("root", "reviewer"),
+        ("implementer", "analyst"), ("implementer", "reviewer"), ("analyst", "reviewer")]]})
+
+
 FLOW_TEMPLATES = [
     {
         "key": "planner-executor-reviewer",
@@ -74,6 +94,11 @@ def validate_graph(graph: dict) -> dict:
         if role:
             node["precisionRole"] = role
         node["description"] = str(node.get("description") or "")
+        backend = node.get("backend") or ""
+        if not isinstance(backend, str) or (backend and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", backend)):
+            raise ValueError("Agent backend must be a valid local backend identifier.")
+        if backend:
+            node["backend"] = backend
         if "tools" in node and (not isinstance(node["tools"], list) or any(not isinstance(t, str) for t in node["tools"])):
             raise ValueError("Agent tools must be a list of registered function names.")
         temperature = node.get("temperature", 0.2)

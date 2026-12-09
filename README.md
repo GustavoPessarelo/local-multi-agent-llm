@@ -1349,5 +1349,65 @@ configured 19-dollar freight policy, reporting 391 instead of the expected 410.
 The trace records that quality failure separately from successful orchestration;
 no answers or tool results were fabricated by the executor. Deterministic tests
 also verify nested recursion, repeat calls, approvals, permissions, cancellation,
-budgets and root-only publication. No inference benchmarks were rerun. Step 3 and
-frontend changes are not included.
+budgets and root-only publication. No inference benchmarks were rerun. Application integration is described below.
+
+
+## Application integration (architecture Step 3)
+
+Start the existing app with `./scripts/dev.ps1` and open
+[Local Agent Studio](http://127.0.0.1:4200). Django remains on port 8000 and the
+inference gateway on 1235; native model services keep their existing configuration.
+The startup script now captures worker logs and verifies its live process lease
+through `/api/health` instead of claiming success after merely launching a process.
+
+The worker-queue blocker was an unhandled SQLite `database is locked` error during
+read-then-write claiming. Queue claims now use one atomic `UPDATE ... RETURNING`,
+the worker retries temporary contention, and its stable OS-held lock prevents
+duplicate consumers. A restarted lease owner recovers interrupted running
+continuations. PID files cannot strand the queue. SQLite's busy timeout is 30
+seconds. Errors and unavailable inference services still produce explicit failed
+runs rather than successful placeholder answers.
+
+The existing playbook editor now exposes name, description, system prompt,
+backend, public model ID, temperature, generation token limit, precision role and
+available tools per agent. Root selection, node dragging, directed permission
+edges, version restore/save and JSON import/export are available. A model must
+belong to its selected backend. Legacy settings are preserved, and the seed
+command creates missing demo versions without replacing user-edited versions.
+The editable **Collaborative agents** template contains root, analyst, implementer
+and reviewer. Edges grant permissions; no call sequence or reviewer stage is forced.
+Narrow layouts expose navigation and agent/playbook selectors as well.
+
+Chat displays a collapsible tree keyed by invocation ID, including delegated
+tasks, actual model/backend/precision, function arguments, real results, nested
+specialist answers, repeated invocations, returns, timings and errors. The root's
+answer appears separately. Existing flat traces remain viewable. SSE reconnects
+from the last sequence, deduplicates replayed events, and resumes an active or
+approval-paused run after page reload. Cancellation and approval failures continue
+following the actual persisted run state. Markdown, tables and fenced code render
+through `marked` and Angular HTML sanitization; no HTML trust bypass is used.
+A conservative presentation adapter handles an extra JSON-string layer around
+fenced Markdown while preserving ambiguous code string literals and stored output.
+
+The browser-submitted demonstration is saved in the **Step 3 — Application
+demonstration** project, playbook **Collaborative agents**, run **18**. The worker
+consumed the UI request, root obtained actual analyst and implementer answers,
+both specialists used the reviewer dynamically, and root returned the correct
+410-dollar total and `order_total` implementation (zero quantity returns zero).
+The browser was reloaded during execution and restored the nested trace. The
+actual events and outputs are committed in `experiments/application-demo-result.json`.
+Three model protocol-format errors were corrected within the existing budgets;
+they are recorded separately from application failures. The first attempt exposed
+context references that were too verbose for the native 2K limit; shorter
+references and a nonduplicated root objective fixed admission, verified with
+rendered token counts before the successful retry. Full originals remain persisted.
+No inference benchmarks or model search were run.
+
+Focused checks:
+
+```powershell
+.\.venv314\Scripts\python.exe backend/manage.py test core.test_application core.tests core.test_agent_loop core.test_local_llm_structured
+cd frontend
+npm run test:ui
+npm run build
+```

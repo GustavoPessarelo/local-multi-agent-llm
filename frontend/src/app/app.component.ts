@@ -1,9 +1,12 @@
 import { CommonModule } from '@angular/common';
 import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { ExecutionTreeComponent } from './execution-tree.component';
+import { MarkdownPipe } from './markdown.pipe';
+import { mergeEvents } from './execution-tree';
 import {
   ApiService, ChatMessage, ChatRun, Conversation, Flow, FlowEdge, FlowGraph, FlowNode,
-  FlowTemplate, MemoryEntry, Project, Resource, RunEvent, SearchResult, Tool,
+  FlowTemplate, MemoryEntry, ModelInfo, Project, Resource, RunEvent, SearchResult, Tool,
 } from './api.service';
 
 type Page = 'chat' | 'flows' | 'config';
@@ -13,7 +16,7 @@ type DeleteTarget = { type: 'conversation' | 'project'; id: number; name: string
 type TraceFilter = 'all' | 'agents' | 'tools' | 'errors';
 
 @Component({
-  selector: 'lap-root', standalone: true, imports: [CommonModule, FormsModule],
+  selector: 'lap-root', standalone: true, imports: [CommonModule, FormsModule, ExecutionTreeComponent, MarkdownPipe],
   templateUrl: './app.component.html', styleUrl: './app.component.css',
 })
 export class AppComponent implements OnInit, OnDestroy {
@@ -24,12 +27,14 @@ export class AppComponent implements OnInit, OnDestroy {
   loginPassword = '';
   loginBusy = false;
   page: Page = 'chat';
+  sidebarOpen = false;
   configTab: ConfigTab = 'memory';
   projects: Project[] = [];
   conversations: Conversation[] = [];
   resources: Resource[] = [];
   tools: Tool[] = [];
   models: string[] = [];
+  modelInfo: ModelInfo[] = [];
   messages: ChatMessage[] = [];
   flows: Flow[] = [];
   flowTemplates: FlowTemplate[] = [];
@@ -89,7 +94,9 @@ export class AppComponent implements OnInit, OnDestroy {
 
   ngOnDestroy() { this.streamController?.abort(); }
 
-  navigate(page: Page) { this.page = page; this.render(); }
+  refresh() { this.render(); }
+  toggleSidebar() { this.sidebarOpen = !this.sidebarOpen; this.render(); }
+  navigate(page: Page) { this.page = page; this.sidebarOpen = false; this.render(); }
   setConfigTab(tab: ConfigTab) { this.configTab = tab; this.render(); }
 
   async login() {
@@ -122,7 +129,10 @@ export class AppComponent implements OnInit, OnDestroy {
     this.flowTemplates = templates.templates;
     this.selectedTool = this.tools[0]?.name ?? '';
     try {
-      this.models = (await this.api.models()).data.map(item => item.id).filter(id => !id.toLowerCase().includes('embed'));
+      this.modelInfo = (await this.api.models()).data;
+      this.models = this.modelInfo.map(item => item.id).filter(id => !id.toLowerCase().includes('embed'));
+      const preferred = localStorage.getItem('local-agent-model');
+      if (preferred && this.models.includes(preferred)) this.model = preferred;
       if (!this.models.includes(this.model) && this.models[0]) this.model = this.models[0];
     } catch { this.models = [this.model]; }
     if (this.projects[0]) await this.selectProject(this.projects[0]);
@@ -143,6 +153,7 @@ export class AppComponent implements OnInit, OnDestroy {
   async selectProject(project: Project) {
     if (this.busy) return;
     const token = ++this.projectLoadToken;
+    this.sidebarOpen = false;
     this.project = project;
     this.conversation = null;
     this.messages = [];
@@ -177,10 +188,26 @@ export class AppComponent implements OnInit, OnDestroy {
 
   async selectConversation(conversation: Conversation) {
     if (this.busy) return;
+    this.sidebarOpen = false;
     this.closeTrace();
     this.conversation = conversation;
     this.editingConversationTitle = conversation.title;
-    try { this.messages = (await this.api.messages(conversation.id)).messages; }
+    try {
+      const response = await this.api.messages(conversation.id);
+      this.messages = response.messages;
+      this.runEvents = [];
+      this.currentRun = response.latestRun ? (await this.api.chatRun(response.latestRun.id)).run : null;
+      if (this.currentRun) {
+        this.runEvents = this.currentRun.events;
+        this.selectedChatFlowId = this.currentRun.flowId;
+        this.model = this.currentRun.model;
+        if (this.isActive(this.currentRun)) {
+          this.busy = true;
+          this.messages.push({role: 'assistant', content: this.currentRun.output || '', metadata: {chatRunId: this.currentRun.id}});
+          void this.followRun(this.currentRun.id, this.currentRun.lastEventId);
+        }
+      }
+    }
     catch (error) { this.fail(error); }
     finally { this.render(); }
   }
@@ -234,6 +261,7 @@ export class AppComponent implements OnInit, OnDestroy {
   async send() {
     if (!this.input.trim() || !this.conversation || this.busy) return;
     const content = this.input.trim();
+    localStorage.setItem('local-agent-model', this.model);
     const conversationId = this.conversation.id;
     this.input = '';
     this.messages = [...this.messages, {role: 'user', content}, {role: 'assistant', content: ''}];
@@ -260,44 +288,72 @@ export class AppComponent implements OnInit, OnDestroy {
     this.generationStatus = 'Cancelando execução…';
     this.render();
     try {
-      await this.api.cancelChat(this.currentRun.id);
+      const response = await this.api.cancelChat(this.currentRun.id);
       this.streamController?.abort();
-      this.notice = 'Geração interrompida.';
-    } catch (error) { this.fail(error); }
-    finally { await this.reloadConversation(); this.finishBusy(); }
+      this.mergeRun(response.run);
+      this.notice = 'Cancelamento solicitado.';
+      if (this.isActive(response.run)) await this.followRun(response.run.id, response.run.lastEventId);
+      else { await this.reloadConversation(); this.finishBusy(); }
+    } catch (error) { this.fail(error); this.render(); }
+  }
+
+  isActive(run: ChatRun) { return !['completed', 'failed', 'cancelled'].includes(run.status); }
+  hasInvocations(events: RunEvent[]) { return events.some(e => e.type === 'agent_started' && typeof e.invocationId === 'string'); }
+
+  private mergeRun(state: ChatRun) {
+    const previous = this.currentRun?.id === state.id ? this.currentRun.events : [];
+    this.currentRun = {...state, events: mergeEvents(previous, state.events)};
+    this.runEvents = this.currentRun.events;
+    if (this.traceRun?.id === state.id) this.traceRun = this.currentRun;
   }
 
   private async followRun(runId: number, after: number) {
     this.streamController?.abort();
-    this.streamController = new AbortController();
-    try {
-      const response = await fetch(`/api/chat-runs/${runId}/events?after=${after}`, {signal: this.streamController.signal});
-      if (!response.ok || !response.body) throw new Error(await this.responseError(response));
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const next = await reader.read();
-        if (next.done) break;
-        buffer += decoder.decode(next.value, {stream: true});
-        const packets = buffer.split('\n\n');
-        buffer = packets.pop() ?? '';
-        for (const packet of packets) this.consumePacket(packet);
-      }
-      const latest = (await this.api.chatRun(runId)).run;
-      this.currentRun = latest;
-      if (latest.status === 'awaiting_approval' && latest.pendingApproval) {
-        this.approval = {...latest.pendingApproval, created: true, chatRunId: latest.id};
-        this.generationStatus = 'Aguardando aprovação de tool.';
+    const controller = new AbortController();
+    this.streamController = controller;
+    let cursor = after;
+    while (!controller.signal.aborted) {
+      try {
+        const response = await fetch(`/api/chat-runs/${runId}/events?after=${cursor}`, {signal: controller.signal});
+        if (!response.ok || !response.body) throw new Error(await this.responseError(response));
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        try {
+          while (!controller.signal.aborted) {
+            const next = await reader.read();
+            if (next.done) break;
+            buffer += decoder.decode(next.value, {stream: true});
+            const packets = buffer.split('\n\n');
+            buffer = packets.pop() ?? '';
+            for (const packet of packets) this.consumePacket(packet);
+            cursor = this.currentRun?.lastEventId ?? cursor;
+          }
+        } finally { reader.releaseLock(); }
+        if (controller.signal.aborted) return;
+        const latest = (await this.api.chatRun(runId)).run;
+        this.mergeRun(latest);
+        cursor = latest.lastEventId;
+        if (latest.status === 'awaiting_approval' && latest.pendingApproval) {
+          this.approval = {...latest.pendingApproval, created: true, chatRunId: latest.id};
+          this.generationStatus = 'Aguardando aprovação de tool.';
+          this.render();
+          return;
+        }
+        if (!this.isActive(latest)) {
+          if (latest.status === 'failed') this.error = latest.error;
+          if (latest.profilingFile) this.notice = `Profiling salvo em ${latest.profilingFile}`;
+          await this.reloadConversation();
+          this.finishBusy();
+          return;
+        }
+        // SSE windows expire deliberately; continue the same persisted run.
+      } catch (error) {
+        if (controller.signal.aborted || (error as Error)?.name === 'AbortError') return;
+        this.generationStatus = 'Ligação interrompida. Reconectando à execução…';
         this.render();
-        return;
+        await new Promise(resolve => setTimeout(resolve, 1000));
       }
-      if (latest.status === 'failed') this.error = latest.error;
-      if (latest.profilingFile) this.notice = `Profiling salvo em ${latest.profilingFile}`;
-      await this.reloadConversation();
-      this.finishBusy();
-    } catch (error) {
-      if ((error as Error)?.name !== 'AbortError') { this.fail(error); this.finishBusy(); }
     }
   }
 
@@ -309,14 +365,14 @@ export class AppComponent implements OnInit, OnDestroy {
     const payload = JSON.parse(raw) as RunEvent | ChatRun;
     if (type === 'run_state') {
       const state = payload as ChatRun;
-      this.currentRun = state;
-      if (this.traceRun?.id === state.id) this.traceRun = state;
+      this.mergeRun(state);
       this.render();
       return;
     }
     const event = payload as RunEvent;
     if (typeof event.id === 'number') {
-      this.runEvents = [...this.runEvents, event];
+      if (this.runEvents.some(item => item.id === event.id)) return;
+      this.runEvents = mergeEvents(this.runEvents, [event]);
       if (this.currentRun) {
         this.currentRun.lastEventId = Math.max(this.currentRun.lastEventId, event.id);
         this.currentRun.events = [...this.currentRun.events.filter(item => item.id !== event.id), event];
@@ -326,9 +382,9 @@ export class AppComponent implements OnInit, OnDestroy {
         openTrace.events = [...openTrace.events.filter(item => item.id !== event.id), event];
       }
     }
-    if (type === 'run_started') this.generationStatus = 'Execução iniciada no modelo local.';
-    if (type === 'agent_started') this.generationStatus = event.message ?? `${event.agentName} trabalhando…`;
-    if (type === 'delegated') this.generationStatus = event.message ?? `${event.fromAgentName} delegou para ${event.toAgentName}.`;
+    if (type === 'run_started') { this.generationStatus = 'Execução iniciada no modelo local.'; if (this.currentRun) this.currentRun.status = 'running'; }
+    if (type === 'agent_started') this.generationStatus = (typeof event.message === 'string' ? event.message : `${event.agentName} trabalhando…`);
+    if (type === 'delegated') this.generationStatus = (typeof event.message === 'string' ? event.message : `${event.fromAgentId} → ${event.toAgentId}`);
     if (type === 'delta') {
       this.generationStatus = '';
       const last = this.messages[this.messages.length - 1];
@@ -420,7 +476,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   traceEventSummary(event: RunEvent): string {
-    if (event.message) return event.message;
+    if (typeof event.message === 'string') return event.message;
     if (event.type === 'run_started') return `Modelo local: ${this.traceRun?.model ?? ''}`;
     if (event.type === 'agent_started') return event.objective ? `Objetivo: ${event.objective.slice(0, 180)}` : 'Agente recebeu a etapa.';
     if (event.type === 'agent_completed') return event.decision === 'delegate' ? `Decidiu delegar para ${event.targetAgentName ?? event.targetAgentId}.` : 'Produziu a resposta desta etapa.';
@@ -485,7 +541,13 @@ export class AppComponent implements OnInit, OnDestroy {
         if (result.assistant) this.messages.push(result.assistant);
         this.page = 'chat';
       }
-    } catch (error) { this.fail(error); this.finishBusy(); }
+    } catch (error) {
+      this.fail(error);
+      // A failed tool is still a real result and the API requeues its caller.
+      // Keep following that continuation instead of abandoning the live run.
+      if (approval.chatRunId) await this.followRun(approval.chatRunId, this.currentRun?.lastEventId ?? 0);
+      else this.finishBusy();
+    }
   }
 
   async declineTool() {
@@ -499,6 +561,30 @@ export class AppComponent implements OnInit, OnDestroy {
     } catch (error) { this.fail(error); this.finishBusy(); }
   }
 
+  backends() { return [...new Set(this.modelInfo.map(m => m.backend || m.owned_by || 'local'))]; }
+  nodeModels(node: FlowNode) { return this.modelInfo.filter(m => !node.backend || (m.backend || m.owned_by || 'local') === node.backend).map(m => m.id); }
+  changeNodeBackend(node: FlowNode) {
+    const models = this.nodeModels(node);
+    if (node.backend && !models.includes(node.model || this.model)) node.model = models[0] ?? '';
+    this.render();
+  }
+  toggleNodeTool(node: FlowNode, name: string) { node.tools = this.toggle(node.tools ?? this.enabledTools, name); this.render(); }
+  exportGraph() {
+    const blob = new Blob([JSON.stringify(this.graph, null, 2)], {type: 'application/json'});
+    const url = URL.createObjectURL(blob); const a = document.createElement('a');
+    a.href = url; a.download = 'playbook.json'; a.click(); URL.revokeObjectURL(url);
+  }
+  async importGraph(event: Event) {
+    const file = (event.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    try {
+      const graph = JSON.parse(await file.text()) as FlowGraph;
+      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !graph.rootId) throw new Error('JSON de playbook inválido.');
+      this.graph = this.copyGraph(graph); this.selectedNode = this.graph.nodes[0] ?? null;
+      this.notice = 'Playbook importado. Salve uma nova versão para validar e persistir.';
+    } catch (error) { this.fail(error); }
+    finally { (event.target as HTMLInputElement).value = ''; this.render(); }
+  }
   toggleAgentTool(name: string) { this.enabledTools = this.toggle(this.enabledTools, name); this.render(); }
 
   async createFlow(template: FlowTemplate) {
@@ -515,6 +601,9 @@ export class AppComponent implements OnInit, OnDestroy {
     catch (error) { this.fail(error); } finally { this.render(); }
   }
 
+  selectNodeById(id: string) { this.selectedNode = this.graph.nodes.find(n => n.id === id) ?? null; this.render(); }
+  async selectFlowById(id: number) { const flow = this.flows.find(f => f.id === Number(id)); if (flow) await this.selectFlow(flow); }
+  async createCollaborativeFlow() { const template = this.flowTemplates.find(t => t.key === 'collaborative-agents'); if (template) await this.createFlow(template); }
   async selectFlow(flow: Flow) {
     try {
       const [detail, versions] = await Promise.all([this.api.flow(flow.id), this.api.flowVersions(flow.id)]);
@@ -632,13 +721,13 @@ export class AppComponent implements OnInit, OnDestroy {
 
   trackId(_: number, item: {id: number | string}) { return item.id; }
   private toggle(values: string[], value: string) { return values.includes(value) ? values.filter(item => item !== value) : [...values, value]; }
-  private newNode(x: number, y: number, name = `Agente ${this.graph.nodes.length + 1}`): FlowNode { return {id: `agent-${Date.now()}-${Math.floor(Math.random() * 1000)}`, name, x, y, model: '', systemPrompt: 'Você é um agente local especializado. Resolva a tarefa com precisão.'}; }
+  private newNode(x: number, y: number, name = `Agente ${this.graph.nodes.length + 1}`): FlowNode { return {id: `agent-${Date.now()}-${Math.floor(Math.random() * 1000)}`, name, x, y, model: '', description: '', backend: '', temperature: 0.2, maxTokens: null, tools: [], systemPrompt: 'Você é um agente local especializado. Resolva a tarefa com precisão.'}; }
   private copyGraph(graph: FlowGraph): FlowGraph {
     const copy = JSON.parse(JSON.stringify(graph)) as FlowGraph;
-    copy.nodes.forEach(node => { node.model ??= ''; });
+    copy.nodes.forEach(node => { node.model ??= ''; node.backend ??= ''; node.description ??= ''; node.temperature ??= 0.2; node.maxTokens ??= null; });
     return copy;
   }
   private render() { this.changeDetector.detectChanges(); }
-  private fail(error: unknown) { this.error = error instanceof Error ? error.message : String(error); }
+  private fail(error: unknown) { const detail = error as {error?: {error?: string}; message?: string}; this.error = detail?.error?.error ?? detail?.message ?? String(error); }
   private async responseError(response: Response) { const text = await response.text(); try { return JSON.parse(text).error ?? text; } catch { return text || 'Falha na requisição.'; } }
 }

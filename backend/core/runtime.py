@@ -1,5 +1,5 @@
 """Persistent chat worker; recursive execution lives in agent_loop."""
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connection
 from django.utils import timezone
 
 from .agent_loop import AgentCancelled, AwaitingApproval, execute_agents
@@ -83,10 +83,10 @@ def execute_chat_run(run_id):
                 run.save(update_fields=["first_token_at"])
             append_event(run, "delta", content=result.answer, invocationId=result.invocation_id)
             run.refresh_from_db(fields=["events"])
-            message = Message.objects.create(conversation=run.conversation, role="assistant", content=result.answer,
-                metadata={"chatRunId": run.id, "flowId": run.flow_version.flow_id if run.flow_version_id else None,
+            message, _ = Message.objects.get_or_create(conversation=run.conversation, role="assistant", metadata__chatRunId=run.id,
+                defaults={"content": result.answer, "metadata": {"chatRunId": run.id, "flowId": run.flow_version.flow_id if run.flow_version_id else None,
                           "flowName": run.flow_version.flow.name if run.flow_version_id else None,
-                          "invocationId": result.invocation_id, "traceAgents": trace_agents(run.events), "traceStatus": result.status})
+                          "invocationId": result.invocation_id, "traceAgents": trace_agents(run.events), "traceStatus": result.status}})
             append_event(run, status, messageId=message.id, invocationId=result.invocation_id)
         _finalize(run, status, result.answer, result.error or (result.status if status != "completed" else ""))
         if result.status == "completed":
@@ -135,12 +135,14 @@ def reachable_successors(graph, current_id, default_model, depth_limit=4):
 
 
 def claim_next_run() -> int | None:
-    with transaction.atomic():
-        run = ChatRun.objects.filter(status="queued").order_by("created_at").first()
-        if not run:
-            return None
-        updated = ChatRun.objects.filter(id=run.id, status="queued").update(status="running")
-        return run.id if updated else None
+    # One write avoids SQLite's read-transaction -> write-lock upgrade race.
+    table = connection.ops.quote_name(ChatRun._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(f"UPDATE {table} SET status = %s WHERE id = "
+            f"(SELECT id FROM {table} WHERE status = %s ORDER BY created_at, id LIMIT 1) "
+            "AND status = %s RETURNING id", ["running", "queued", "queued"])
+        row = cursor.fetchone()
+    return row[0] if row else None
 
 
 def request_cancel(run: ChatRun) -> None:

@@ -20,9 +20,10 @@ from .local_llm import complete, list_models, stream_chat
 from .memory import create_memory, search_project, serialize_memory
 from .auth import valid_credentials
 from .models import AuditEvent, ChatRun, Conversation, Flow, FlowRun, FlowVersion, MemoryEntry, Message, Project, Resource, ToolDefinition, ToolInvocation
-from .orchestration import FLOW_TEMPLATES, start_flow_run, validate_graph
+from .orchestration import FLOW_TEMPLATES, collaborative_graph, start_flow_run, validate_graph
 from .runtime import append_event, request_cancel
 from .tools import ToolCancelledError, ensure_builtin_tools, execute
+from .worker import worker_status
 
 
 def data(request) -> dict:
@@ -155,7 +156,7 @@ def auth_session(request):
 
 @require_GET
 def health(request):
-    return JsonResponse({"ok": True, "provider": "local-openai-compatible"})
+    return JsonResponse({"ok": True, "provider": "local-openai-compatible", "worker": worker_status()})
 
 
 @require_GET
@@ -249,7 +250,9 @@ def should_consider_tools(conversation: Conversation, enabled_tools: list[str]) 
 def messages(request, conversation_id: int):
     conversation = get_object_or_404(Conversation, id=conversation_id)
     if request.method == "GET":
-        return JsonResponse({"messages": [serialize_message(item) for item in conversation.messages.all()]})
+        latest = conversation.chat_runs.select_related("flow_version__flow").order_by("-created_at").first()
+        return JsonResponse({"messages": [serialize_message(item) for item in conversation.messages.all()],
+            "latestRun": serialize_chat_run(latest, (latest.events or [{}])[-1].get("id", 0)) if latest else None})
     if request.method != "POST":
         return JsonResponse({"error": "Método não permitido."}, status=405)
     try:
@@ -445,7 +448,7 @@ def decline_tool(request, invocation_id: int):
 
 @require_GET
 def flow_templates(request):
-    return JsonResponse({"templates": FLOW_TEMPLATES})
+    return JsonResponse({"templates": [{"key": "collaborative-agents", "name": "Collaborative agents", "description": "Root, analyst, implementer and optional reviewer. Calls are chosen by the model.", "graph": collaborative_graph()}, *FLOW_TEMPLATES]})
 
 
 @csrf_exempt
@@ -457,7 +460,7 @@ def flows(request, project_id: int):
         return JsonResponse({"error": "Método não permitido."}, status=405)
     try:
         payload = data(request)
-        template = next((item for item in FLOW_TEMPLATES if item["key"] == payload.get("templateKey")), None)
+        template = next((item for item in [{"key": "collaborative-agents", "name": "Collaborative agents", "description": "Dynamic collaboration through call_agent", "graph": collaborative_graph()}, *FLOW_TEMPLATES] if item["key"] == payload.get("templateKey")), None)
         graph = validate_graph(json.loads(json.dumps(template["graph"] if template else payload.get("graph", {}))))
         name = str(payload.get("name") or (template["name"] if template else "Novo fluxo")).strip()[:120]
         description = str(payload.get("description") or (template["description"] if template else "")).strip()[:2_000]
