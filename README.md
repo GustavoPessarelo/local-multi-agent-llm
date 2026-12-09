@@ -23,7 +23,7 @@ The application retains its OpenAI-compatible API and per-agent model selection.
 | 5 | Reachable-successor model prediction, cost-aware residency, early DELEGATE prefetch and cancellation | Deterministic, branching, repeated and wrong-route traces; offline oracle reference |
 | 6 | Persistent token-prefix KV reuse, pooling, CPU/GPU placement, cost-aware eviction and joint admission | Matched 2K workloads plus separate 2K–32K capacity experiments |
 | 7 | Packed INT8/INT4/NF4, per-module mixed precision and calibrated request-boundary adaptive selection | Static variants measured; adaptive end-to-end validation remains unfinished |
-| 8 | OpenAI gateway, backend-qualified model IDs, isolated native-engine launchers | Windows PyTorch and WSL2 vLLM 3B/7B BF16 measured; TensorRT-LLM pending execution validation |
+| 8 | OpenAI gateway, backend-qualified model IDs, isolated native-engine launchers | Windows PyTorch, WSL2 vLLM 3B/7B BF16 and TensorRT-LLM 1.3.0 PyTorch-executor 3B BF16 executed and benchmarked; compiled TensorRT engines and TRT-LLM 7B unvalidated |
 
 ### Main measured results
 
@@ -47,14 +47,18 @@ SHA-256 hashes are retained in [the plotting data](docs/figures/measurements.jso
 The small Step 8 comparison uses Qwen2.5-3B-Instruct BF16, context 2048, greedy
 generation (temperature 0, seed 42), two warm serial 32-token requests and one
 batch of three concurrent requests. These are **Windows PyTorch versus WSL2
-vLLM configurations**, not a controlled engine-only comparison. The Windows
+vLLM and TensorRT-LLM configurations**, not a controlled engine-only comparison. The Windows
 environment used PyTorch 2.10.0+cu128; the successful vLLM environment used
-vLLM 0.35.0 and PyTorch 2.14.0+cu130 with eager execution.
+vLLM 0.35.0 and PyTorch 2.14.0+cu130 with eager execution. TensorRT-LLM 1.3.0
+used its optimized **PyTorch executor**, Ubuntu 24.04 WSL2 and CUDA Toolkit 13.4.
+This is distinct from our custom PyTorch engine and from a compiled TensorRT
+engine built with `trtllm-build`; the compiled-engine workflow was not tested.
 
 | Configuration | TTFT (ms) | TPOT (ms) | Serial tokens/s | Request latency (s) | Peak device VRAM / process-tree RAM (GiB) | Concurrency-3 tokens/s |
 |---|---:|---:|---:|---:|---:|---:|
 | PyTorch / Windows | 102.09 | 43.25 | 20.24 | 1.583 | 9.26 / 6.35 | 22.45 |
 | vLLM / Ubuntu WSL2 | 58.09 | 30.19 | 32.39 | 0.994 | 10.77 / 4.15 | 76.45 |
+| TensorRT-LLM PyTorch executor / Ubuntu WSL2 | 17.39 | 11.70 | 84.12 | 0.380 | 11.10 / 6.46 | 230.55 |
 
 The recorded vLLM configuration delivered **1.60×** serial and **3.41×**
 concurrent throughput, while using more device VRAM. TTFT/TPOT are observed
@@ -62,9 +66,13 @@ from HTTP text streaming and actual output token counts; text buffering means
 they are not exact device token timestamps. Memory is sampled every 20 ms
 during the warm workload: device usage includes display allocations and RSS
 sums process trees, potentially double-counting shared pages. OS memory
-accounting and runtime versions differ. No cold-load peak or TensorRT-LLM
-performance number is inferred. Raw sources are `data/inference/step8/` files
-`pytorch-3b.json` and `vllm-3b-bf16.json`.
+accounting and runtime versions differ. No cold-load peak is inferred. Raw
+sources are `data/inference/step8/` files `pytorch-3b.json`,
+`vllm-3b-bf16.json` and `trtllm-3b-bf16.json`. The TensorRT-LLM configuration
+delivered 84.12 serial and 230.55 concurrent tokens/s in this saved small run.
+Batching, KV cache handling, kernels, graph behavior, OS and runtime settings
+were not individually ablated: **individual optimization contributions have
+not been isolated**. These results compare complete recorded configurations.
 
 ### Additional bounded vLLM runs
 
@@ -95,14 +103,16 @@ the brief attempt limit. Its limitation and startup log are retained under
 The bounded application check reported a limitation; see
 `data/inference/step8/vllm-application-check.json`.
 
-TensorRT-LLM remains pending execution validation. No additional configurations
-or eager reruns were used. Regenerate only the affected figures with:
+TensorRT-LLM 3B BF16 execution and benchmarking are now complete; its compiled
+TensorRT engine workflow and all 7B configurations remain unvalidated. No
+additional benchmark configurations or eager reruns were used for documentation.
+Regenerate only the affected figures with:
 
 ```powershell
 python experiments/plot_inference.py --figures 8 10
 ```
 
-![PyTorch and vLLM configuration comparison](docs/figures/08_pytorch_vllm.png)
+![PyTorch, vLLM and TensorRT-LLM PyTorch-executor comparison](docs/figures/08_pytorch_vllm.png)
 
 ### Quality and experimental boundaries
 
@@ -122,8 +132,11 @@ completion; completion is not functional success. The BF16 application run
 had **32/33 infrastructure failures** and is excluded from the workflow
 latency comparison. A faster incorrect workflow is not a quality improvement.
 No adaptive-policy benchmark or successful multi-model quantized co-residency
-experiment is claimed. TensorRT-LLM remains pending execution validation;
-multi-GPU execution is outside the implemented scope.
+experiment is claimed. TensorRT-LLM validation covers only the existing 3B BF16
+checkpoint, context 2048 and the small serial/concurrency-three workload with
+its PyTorch executor. Compiled TensorRT engines, TRT-LLM 7B, other precisions,
+longer contexts and higher concurrency remain unvalidated. Multi-GPU execution
+is outside the implemented scope.
 
 ![KV reuse and context capacity](docs/figures/05_kv_reuse.png)
 
@@ -145,7 +158,7 @@ multiplied across stages. No missing measurement is filled with a zero.
 | KV reuse, context capacity and TTFT | [05](docs/figures/05_kv_reuse.png) | [SVG](docs/figures/05_kv_reuse.svg) |
 | Residency and graph scheduling | [06](docs/figures/06_residency_graph.png) | [SVG](docs/figures/06_residency_graph.svg) |
 | Preliminary quality–performance trade-off | [07](docs/figures/07_quality_performance.png) | [SVG](docs/figures/07_quality_performance.svg) |
-| PyTorch / vLLM configuration comparison | [08](docs/figures/08_pytorch_vllm.png) | [SVG](docs/figures/08_pytorch_vllm.svg) |
+| PyTorch / vLLM / TensorRT-LLM PyTorch-executor comparison | [08](docs/figures/08_pytorch_vllm.png) | [SVG](docs/figures/08_pytorch_vllm.svg) |
 | Independently normalized speedups | [09](docs/figures/09_normalized_speedups.png) | [SVG](docs/figures/09_normalized_speedups.svg) |
 | Concurrent throughput | [10](docs/figures/10_concurrent_throughput.png) | [SVG](docs/figures/10_concurrent_throughput.svg) |
 
@@ -195,7 +208,8 @@ Angular ──proxy /api──► Django :8000 ──► SQLite
                                              │      └──► shared weight, KV and staging budgets
                                              ├──► WSL2 vLLM :1238
                                              │      └──► native batching, kernels and KV cache
-                                             └──► TensorRT-LLM :1239 (pending validation)
+                                             └──► WSL2 TensorRT-LLM :1239
+                                                    └──► optimized PyTorch executor (3B BF16 validated)
 ```
 
 O frontend nunca chama a LLM diretamente. O backend aceita apenas
@@ -1100,17 +1114,58 @@ The benchmark records eager execution and context 2048. The launcher defaults
 documented below are configuration options, not proof that every option was
 used in the manual benchmark.
 
-**TensorRT-LLM remains pending execution validation**, including installation
-completion, GPU compatibility and model execution. Its isolated Linux
-requirements and launcher are provided, but no throughput/latency result is
-claimed. A future setup should use its own user-owned environment, install the
-OpenMPI prerequisites and `inference/requirements-trtllm.txt` with NVIDIA's
-package index, and stop the other GPU engine before launching it:
+**TensorRT-LLM 1.3.0 installation, 3B BF16 execution and benchmarking completed
+successfully** on this RTX 5070. The working setup is **Ubuntu 24.04 WSL2,
+Python 3.12, `~/venvs/trtllm`, CUDA Toolkit 13.4**, with the optimized PyTorch
+executor. The original 3B BF16 checkpoint is reused; no compiled TensorRT
+engine is required for this executor path. `/v1/models` and
+`/v1/chat/completions` were tested on port **1239**. The actual native model ID
+is **`qwen2.5-3b-aa8e725`**, and the gateway maps
+`trtllm/Qwen2.5-3B-Instruct` to that ID.
+
+The following documents the manually established setup; these installation
+commands were not rerun during integration finalization. Provision CUDA Toolkit
+13.4 and the Python 3.12/OpenMPI/NUMA development prerequisites in Ubuntu first,
+then install the pinned engine into its own user-owned environment:
 
 ```bash
-# Only after a compatible TensorRT-LLM environment has been installed:
+python3.12 -m venv ~/venvs/trtllm
+source ~/venvs/trtllm/bin/activate
+export CUDA_HOME=/usr/local/cuda-13.4
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+python -m pip install --extra-index-url https://pypi.nvidia.com tensorrt_llm==1.3.0
+
+# Stop the other GPU engine; run from the existing mounted repository:
+cd /mnt/d/Gustavo/Projetos/multiagentes/local-multi-agent-llm
 ~/venvs/trtllm/bin/python -m inference.native trtllm --size 3b
 ```
+
+The launcher requests `--backend pytorch`, port 1239, context 2048, maximum
+three sequences and one GPU. These are launcher settings, not a claim that
+every launch flag was captured in the manual benchmark metadata. The saved
+result is `data/inference/step8/trtllm-3b-bf16.json`; its configuration records
+BF16, WSL2, TensorRT-LLM 1.3.0, the PyTorch executor and context 2048. Preserve
+the working environment rather than reinstalling it. TRT-LLM 7B, quantized
+checkpoints, compiled TensorRT engine conversion/build/loading, and any new
+CUDA Graphs experiments remain unvalidated and were not attempted here.
+
+The corrected gateway mapping was checked against the already-running native
+server. One actual request to `/v1/chat/completions` using public ID
+`trtllm/Qwen2.5-3B-Instruct` returned **`42`**, that same public response model
+ID, and usage of **35 prompt / 3 completion tokens**. This verifies generation
+through the gateway, not just model discovery.
+
+The separate application smoke reached the existing Angular API proxy and
+Django, advertised the TensorRT-LLM model and accepted the chat, but **ChatRun
+15 remained `queued` for 60 seconds**: the existing worker did not consume it
+within the smoke-test window. The request was cancelled and the temporary
+project removed. Application generation with TensorRT-LLM therefore remains
+unverified; no worker debugging, retry or orchestration change was performed.
+Both outcomes are recorded in
+`data/inference/step8/trtllm-application-check.json` and copied into the committed
+plotting snapshot. Native 3B execution/benchmarking and direct gateway
+generation are completed; this application blocker is explicitly separate.
 
 `inference.native` uses native BF16 execution, context 2048, maximum three
 concurrent sequences and one visible GPU. vLLM uses eager execution and a 0.67
@@ -1144,7 +1199,8 @@ with differently scoped device-event or cold-start measurements.
 The initial automated installation filled C: and remounted the new WSL virtual
 disk read-only. Relocation to `data/wsl/Ubuntu-24.04` recovered disk space; the
 successful manual vLLM installation above supersedes that earlier incomplete
-attempt. TensorRT-LLM is still unvalidated. Gateway choices return an explicit
+attempt. The later manual TensorRT-LLM 3B setup and benchmark also succeeded.
+Gateway choices return an explicit
 unavailable error when their native service is stopped; no engine is silently
 substituted. Windows PyTorch serving remains available.
 

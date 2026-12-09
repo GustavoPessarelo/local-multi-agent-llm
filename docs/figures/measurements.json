@@ -976,6 +976,65 @@
       "memory_sampling_ms": 20,
       "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
       "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
+    },
+    "trtllm-3b-bf16": {
+      "backend": "trtllm",
+      "model": "qwen2.5-3b-aa8e725",
+      "configuration": "BF16, WSL2, TensorRT-LLM 1.3.0, PyTorch executor, context 2048",
+      "requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 18.545060000178637,
+          "tpot_ms": 11.667311000036857,
+          "tokens_per_second": 84.10863998668351,
+          "elapsed_seconds": 0.38046031900012167
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 16.235825001785997,
+          "tpot_ms": 11.741398709648731,
+          "tokens_per_second": 84.12699418754066,
+          "elapsed_seconds": 0.3803773130021
+        }
+      ],
+      "concurrent_requests": [
+        {
+          "index": 0,
+          "tokens": 32,
+          "ttft_ms": 20.46089400027995,
+          "tpot_ms": 12.367834903172128,
+          "tokens_per_second": 79.19275302765686,
+          "elapsed_seconds": 0.4040773779997835
+        },
+        {
+          "index": 1,
+          "tokens": 32,
+          "ttft_ms": 31.70189500087872,
+          "tpot_ms": 12.392194741903129,
+          "tokens_per_second": 76.92297966021124,
+          "elapsed_seconds": 0.41600052599824267
+        },
+        {
+          "index": 2,
+          "tokens": 32,
+          "ttft_ms": 31.766531999892322,
+          "tpot_ms": 12.392795870959338,
+          "tokens_per_second": 76.90919518325329,
+          "elapsed_seconds": 0.4160750859991822
+        }
+      ],
+      "ttft_ms": 17.390442500982317,
+      "tpot_ms": 11.704354854842794,
+      "tokens_per_second": 84.11781708711209,
+      "end_to_end_seconds": 0.3804188160011108,
+      "concurrent_tokens_per_second": 230.54666733393418,
+      "peak_process_tree_rss_bytes": 6939385856,
+      "peak_device_used_bytes": 11917574144,
+      "memory_sampling_ms": 20,
+      "memory_scope": "warm workload; RSS sum includes shared pages; VRAM includes display",
+      "timing_scope": "HTTP text streaming; TPOT uses actual token usage, text can be buffered"
     }
   },
   "cuda_timelines": {
@@ -998,6 +1057,37 @@
       "configuration": "BF16; context 2048; GPU utilization .67; max sequences 3; compilation mode 0; FULL_DECODE_ONLY CUDA Graphs",
       "reason": "Not ready within the single 105-second readiness attempt; user requested completion within four minutes. Checkpoint still loading; graph execution was not reached. No retry.",
       "log": "data/inference/step8/vllm-3b-bf16-cudagraphs-server.log"
+    }
+  },
+  "integration_checks": {
+    "trtllm": {
+      "kind": "application_generation_check",
+      "model": "trtllm/Qwen2.5-3B-Instruct",
+      "native_model": "qwen2.5-3b-aa8e725",
+      "backend": "TensorRT-LLM 1.3.0 PyTorch executor",
+      "path": "Angular API proxy -> Django -> existing worker -> inference gateway -> native server",
+      "frontend_status": 200,
+      "native_model_listed": true,
+      "application_model_listed": true,
+      "run_id": 15,
+      "status": "queued",
+      "output": "",
+      "error": "",
+      "actual_application_model": "trtllm/Qwen2.5-3B-Instruct",
+      "success": false,
+      "gateway_generation_verified": true,
+      "temporary_project_removed": true,
+      "application_blocker": "ChatRun 15 remained queued for 60 seconds; the existing worker did not consume it. Cancelled and temporary project removed. No worker investigation or retry.",
+      "gateway_output": "42",
+      "gateway_response_model": "trtllm/Qwen2.5-3B-Instruct",
+      "gateway_usage": {
+        "prompt_tokens": 35,
+        "total_tokens": 38,
+        "completion_tokens": 3,
+        "prompt_tokens_details": {
+          "cached_tokens": 24
+        }
+      }
     }
   },
   "residency_step3": {
@@ -1252,7 +1342,9 @@
       "step8/pytorch-7b.json": "f15dbeeceedcc403638c82b8825067dd1084a886ba39d8917bb88e70464b9c9b",
       "step8/vllm-3b-bf16.json": "673dec357fe9e78f06456ae4da832829b87ff6ab983fd2219ea5e4bec8eaf83f",
       "step8/vllm-7b-bf16-offload.json": "0f673cb31dea06037137bf669464ff65764f862dbb464618e5d5e844a3560026",
+      "step8/trtllm-3b-bf16.json": "c43898862d4a9e8d638fa4b25906751c41a48ef74380c2748d3801353333bb1f",
       "step8/vllm-3b-bf16-cudagraphs-limitation.json": "12110ef744ef85d908d9ec9662bf3726dc6bb4935dc2d5ec570cb6fcab183a2a",
+      "step8/trtllm-application-check.json": "fce2bf00dfd884b655c659d113d1e32895cf0806b11ab4b85b9921f3e1db1fe7",
       "multi-step3-final/on-demand-access.jsonl": "64a285aff52f8632b236421486015ea8487b3bbe90431f6adebfb949380ed656",
       "multi-step3-final/lru-access.jsonl": "f3c3f2c9f3dfa90b28990e4d69e9ca5aa8090515ff340cbaeef758739739bc59",
       "multi-step3-final/lfu-access.jsonl": "c9ec7b827919cec9f0b0e03557f194db2fc610cebe8357f0108ad82c32ae3ef5",
@@ -1261,6 +1353,6 @@
       "offload-final/3b-transfer.jsonl": "1793a50eabd9e59af70adac397fb370c02bbbe315c77d232cf843c0963e8192e"
     },
     "selection": "Last record per request index for resumed traces. No new executions. See plotting script.",
-    "scope": "Steps 1–7: Windows RTX 5070. Step 8 compares Windows PyTorch with WSL2 vLLM; not an engine-only causal comparison."
+    "scope": "Steps 1–7: Windows RTX 5070. Step 8 compares Windows PyTorch with WSL2 vLLM and TensorRT-LLM PyTorch executor; not an engine-only causal comparison. Individual optimization contributions are not isolated."
   }
 }

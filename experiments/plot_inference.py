@@ -135,12 +135,14 @@ def extract(root):
         d["kv"][str(context)] = item
     for name in ["pytorch-3b", "pytorch-7b", "vllm-3b-bf16"]:
         d["engines"][name] = a.read(f"step8/{name}.json")
-    for name in ["vllm-7b-bf16-offload", "vllm-3b-bf16-cudagraphs"]:
+    for name in ["vllm-7b-bf16-offload", "vllm-3b-bf16-cudagraphs", "trtllm-3b-bf16"]:
         if (root / f"step8/{name}.json").is_file():
             d["engines"][name] = a.read(f"step8/{name}.json")
     d["engine_limitations"] = {}
     for path in sorted((root / "step8").glob("vllm-*-limitation.json")):
         d["engine_limitations"][path.stem] = a.read(path.relative_to(root).as_posix())
+    if (root / "step8/trtllm-application-check.json").is_file():
+        d["integration_checks"] = {"trtllm": a.read("step8/trtllm-application-check.json")}
     d["residency_step3"] = {}
     for policy in ["on-demand", "lru", "lfu", "cost"]:
         rows = a.read(f"multi-step3-final/{policy}-access.jsonl")
@@ -158,7 +160,7 @@ def extract(root):
             "peak_allocated_gib": max(r["peak_allocated_bytes"] for r in req) / GIB, "requests": len(req)}
     d["provenance"] = {"root": "data/inference", "sha256": a.sources,
         "selection": "Last record per request index for resumed traces. No new executions. See plotting script.",
-        "scope": "Steps 1–7: Windows RTX 5070. Step 8 compares Windows PyTorch with WSL2 vLLM; not an engine-only causal comparison."}
+        "scope": "Steps 1–7: Windows RTX 5070. Step 8 compares Windows PyTorch with WSL2 vLLM and TensorRT-LLM PyTorch executor; not an engine-only causal comparison. Individual optimization contributions are not isolated."}
     return d
 
 
@@ -298,17 +300,20 @@ def plot(d, output, selected=None):
     if "vllm-3b-bf16-cudagraphs" in d["engines"]:
         groups[0][1].append(d["engines"]["vllm-3b-bf16-cudagraphs"])
         groups[0][2].append("vLLM graphs\nWSL2")
+    if "trtllm-3b-bf16" in d["engines"]:
+        groups[0][1].append(d["engines"]["trtllm-3b-bf16"])
+        groups[0][2].append("TRT-LLM PT\nWSL2")
     if "vllm-7b-bf16-offload" in d["engines"]:
         groups.append(("7B · CPU weight offload", [d["engines"]["pytorch-7b"], d["engines"]["vllm-7b-bf16-offload"]],
                        ["PyTorch\nWindows", "vLLM eager\nWSL2"]))
     fig, panels = plt.subplots(len(groups), 4, figsize=(16, 5.6 if len(groups)==1 else 9), squeeze=False)
-    fig.suptitle("Qwen2.5 BF16: PyTorch and vLLM configurations", x=.075, ha="left", fontsize=16, fontweight="bold", y=.97)
+    fig.suptitle("Qwen2.5 BF16: native backend configurations", x=.075, ha="left", fontsize=16, fontweight="bold", y=.97)
     fig.subplots_adjust(left=.075,right=.97,bottom=.20 if len(groups)==1 else .15,top=.81 if len(groups)==1 else .86,wspace=.5,hspace=.6)
     fig.text(.075,.025,"Step 8 • RTX 5070; context 2048; two warm serial 32-token requests/configuration; engines run separately.\n"
-        "Windows vs WSL2/runtime differences remain. CPU-offload mechanisms/placement differ; eager run flags are incompletely recorded.\n"
+        "TRT-LLM PT = TensorRT-LLM PyTorch executor, not a compiled TensorRT engine. OS/runtime, placement and kernel settings differ.\n"
         "Client-stream timing, not CUDA-event timing. Peak device usage includes display; summed RSS can double-count shared pages.", fontsize=8,color="#475569")
     for (title, engines, labels), axes in zip(groups,panels):
-        x=np.arange(len(engines)); width=.33; colors=[COLORS[1],COLORS[4],COLORS[2]][:len(engines)]
+        x=np.arange(len(engines)); width=.33; colors=[COLORS[1],COLORS[4],COLORS[2],COLORS[3]][:len(engines)]
         for offset,key,label,color in [(-width/2,"ttft_ms","TTFT",COLORS[1]),(width/2,"tpot_ms","TPOT",COLORS[4])]:
             b=axes[0].bar(x+offset,[r[key] for r in engines],width,label=label,color=color)
             axes[0].bar_label(b,fmt="%.1f",padding=3,fontsize=8)
@@ -345,8 +350,8 @@ def plot(d, output, selected=None):
     fig.suptitle("Concurrent inference throughput",x=.09,ha="left",fontsize=16,fontweight="bold",y=.97)
     fig.subplots_adjust(left=.09,right=.97,bottom=.20 if len(groups)==1 else .15,top=.80 if len(groups)==1 else .86,wspace=.3,hspace=.6)
     fig.text(.09,.025,"Step 8 • BF16; 32 output tokens/request; serial n=2 and concurrency=3 (one batch); engines run separately.\n"
-        "Windows PyTorch serializes generation; WSL2 vLLM uses native batching. OS/runtime, offload and graph configurations differ.\n"
-        "Small descriptive sample; CUDA Graphs timings are compared with the saved eager run, not a new matched eager rerun.",fontsize=8,color="#475569")
+        "TRT-LLM PT = TensorRT-LLM PyTorch executor; native backends use their own batching. OS/runtime and optimization settings differ.\n"
+        "Small descriptive sample; saved artifacts only. Individual optimization contributions have not been isolated.",fontsize=8,color="#475569")
     for (title,engines,labels),axes in zip(groups,panels):
         x=np.arange(len(engines));width=.33
         for offset,key,label,color in [(-width/2,"tokens_per_second","Serial",COLORS[1]),(width/2,"concurrent_tokens_per_second","Concurrency 3",COLORS[4])]:
@@ -355,7 +360,7 @@ def plot(d, output, selected=None):
         axes[0].set_xticks(x,labels);axes[0].set_ylim(0,max(r[k] for r in engines for k in ["tokens_per_second","concurrent_tokens_per_second"])*1.4)
         axes[0].set_title(title);axes[0].set_ylabel("Aggregate throughput (tokens/s)");axes[0].legend();axes[0].grid(axis="y")
         for i,r in enumerate(engines):
-            axes[1].scatter([i-.07,i,i+.07],[v["ttft_ms"] for v in r["concurrent_requests"]],color=[COLORS[1],COLORS[4],COLORS[2]][i],s=45)
+            axes[1].scatter([i-.07,i,i+.07],[v["ttft_ms"] for v in r["concurrent_requests"]],color=[COLORS[1],COLORS[4],COLORS[2],COLORS[3]][i],s=45)
         axes[1].set_xticks(x,labels);axes[1].set_ylabel("Concurrent request TTFT (ms; each dot = request)");axes[1].set_yscale("log");axes[1].grid(axis="y")
     export(fig, "10_concurrent_throughput", output)
 
