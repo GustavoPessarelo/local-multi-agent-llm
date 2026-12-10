@@ -14,7 +14,7 @@ export type Flow = { id: number; name: string; description: string; activeVersio
 export type FlowTemplate = { key: string; name: string; description: string; graph: FlowGraph };
 export type TraceAgent = { id: string; name: string };
 export type ToolCall = {id: string; type: string; function: {name: string; arguments: string}};
-export type ModelInfo = {id: string; owned_by?: string; backend?: string; precision?: string};
+export type ModelInfo = {id: string; owned_by?: string; backend?: string; precision?: string; aliases?: string[]; supported?: boolean; unsupported_reason?: string; lifecycle?: string; disk_loads?: number};
 export type RunEvent = {
   id: number; type: string; at: string; runId?: number; runType?: string;
   invocationId?: string | number; parentInvocationId?: string | null; childInvocationId?: string;
@@ -24,7 +24,7 @@ export type RunEvent = {
   task?: string; objective?: string; instruction?: string; error?: string; result?: unknown;
   tool?: string | null; toolCallId?: string; toolInvocationId?: number; arguments?: Record<string, unknown>;
   model?: string; backend?: string; precision?: string; durationMs?: number;
-  metrics?: {model?: {checkpoint?: string; precision?: string}; precision_selection?: {selected_variant?: string}};
+  metrics?: {model?: {checkpoint?: string; precision?: string}; precision_selection?: {selected_variant?: string}; residency?: {disk_loads_for_model?: number; host_cache_hit?: boolean; gpu_cache_hit?: boolean; model_switch_ms?: number}; peak_process_rss_bytes?: number; peak_device_used_bytes?: number};
   finishReason?: string; childStatus?: string; fromAgentName?: string; toAgentName?: string;
   fromAgentId?: string; toAgentId?: string; decision?: string; delegated?: boolean;
   targetAgentName?: string | null; targetAgentId?: string | null; availableDelegations?: TraceAgent[];
@@ -59,7 +59,7 @@ export class ApiService {
   cancelChat(id: number) { return firstValueFrom(this.http.post<{run: ChatRun}>(`/api/chat-runs/${id}/cancel`, {})); }
   resources(projectId: number) { return firstValueFrom(this.http.get<{resources: Resource[]}>(`/api/projects/${projectId}/resources`)); }
   tools() { return firstValueFrom(this.http.get<{tools: Tool[]}>('/api/tools')); }
-  models() { return firstValueFrom(this.http.get<{data: ModelInfo[]}>('/api/models')); }
+  models() { return firstValueFrom(this.http.get<{data: ModelInfo[]; active_backend?: string; runtime?: {counters?: Record<string, number>; memory?: {host_weight_bytes: number; allocated_bytes: number; reserved_bytes: number}}}>('/api/models')); }
   async upload(projectId: number, file: File) { const body = new FormData(); body.append('file', file); return firstValueFrom(this.http.post<{resource: Resource}>(`/api/projects/${projectId}/resources`, body)); }
   invoke(projectId: number, conversationId: number | null, tool: string, arguments_: Record<string, unknown>) { return firstValueFrom(this.http.post<{invocation: {id: number}}>(`/api/projects/${projectId}/tools/invocations`, {tool, conversationId, arguments: arguments_})); }
   approve(id: number) { return firstValueFrom(this.http.post<{invocation: {result: unknown}; assistant: ChatMessage | null; chatRunId?: number}>(`/api/tool-invocations/${id}/approve`, {})); }

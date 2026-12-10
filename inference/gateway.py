@@ -17,6 +17,7 @@ import uvicorn
 from . import structured
 from .server import ChatRequest, ChatStream
 from .lifecycle import BackendManager, BackendLeaseMiddleware
+from .catalog import catalog, launch_settings, resolve_model
 
 
 def normalize_choice(choice, tools, tool_choice):
@@ -49,6 +50,8 @@ def normalize_payload(payload, adapter, tools, tool_choice, public):
 
 def create_gateway(config, transport=None):
     engines = config["engines"]
+    active_backend = config.get('active_backend')
+    unified = catalog(engines, active_backend) if active_backend else None
     routes = {}
     tokenizers = {}
     for engine, spec in engines.items():
@@ -59,6 +62,17 @@ def create_gateway(config, transport=None):
             if public in routes:
                 raise ValueError("Duplicate public model ID.")
             routes[public] = (engine, native)
+    if unified:
+        routes = {alias: (active_backend, row['native_model']) for row in unified if row['supported'] for alias in row['aliases']
+                  if not (alias.startswith(('vllm/', 'trtllm/')) and row['precision'] != 'bfloat16')}
+        # Fallback tokenizer lookups use public aliases, all pointing to the
+        # same unchanged checkpoint configured for this native backend.
+        if active_backend != 'pytorch':
+            tokenizers_by_id = engines[active_backend].setdefault('tokenizers', {})
+            for row in unified:
+                source = tokenizers_by_id.get(f'{active_backend}/{row["id"].split("/")[-1]}')
+                if source:
+                    tokenizers_by_id.update({alias: source for alias in row['aliases']})
 
     @asynccontextmanager
     async def lifespan(app):
@@ -68,6 +82,10 @@ def create_gateway(config, transport=None):
             app.state.backends = BackendManager(engines, client)
             if config.get("managed"):
                 app.state.backends.claim()
+                if active_backend:
+                    for other in engines:
+                        if other != active_backend and await app.state.backends.process('status', other):
+                            await app.state.backends.process('stop', other)
             try:
                 yield
             finally:
@@ -76,6 +94,7 @@ def create_gateway(config, transport=None):
 
     app = FastAPI(lifespan=lifespan)
     app.state.routes = routes
+    app.state.catalog = unified
     if config.get("managed"):
         app.add_middleware(BackendLeaseMiddleware)
     agent_slot = anyio.Lock()
@@ -83,6 +102,11 @@ def create_gateway(config, transport=None):
     @app.post("/v1/backends/ensure")
     async def ensure_backend(request: Request):
         body = await request.json()
+        if unified:
+            try:
+                resolve_model(body.get('model', ''), unified)
+            except ValueError as exc:
+                return JSONResponse({'error': {'message': str(exc)}}, status_code=400)
         route = routes.get(body.get("model"))
         if not route:
             return JSONResponse({"error": {"message": "Unknown model."}}, status_code=404)
@@ -114,6 +138,13 @@ def create_gateway(config, transport=None):
         return StreamingResponse(frames(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    @app.post('/v1/invocations/release')
+    async def release_invocation(request: Request):
+        if active_backend == 'pytorch':
+            response = await app.state.client.post(engines['pytorch']['url'] + '/invocations/release', json=await request.json())
+            return Response(response.content, status_code=response.status_code, media_type='application/json')
+        return {'released': True, 'native_cache_managed': True}
+
     async def render_fallback(spec, public, body):
         from transformers import AutoTokenizer
         source = spec["tokenizers"][public]
@@ -139,6 +170,8 @@ def create_gateway(config, transport=None):
         try:
             body = (await request.json())
             parsed = ChatRequest.model_validate(body)
+            if unified:
+                resolve_model(body['model'], unified)
             structured.validate_request(body["messages"], parsed.tools or [], parsed.tool_choice)
             engine, native = routes[body["model"]]
             spec = engines[engine]
@@ -168,10 +201,27 @@ def create_gateway(config, transport=None):
     @app.get("/health/live")
     async def live():
         # Service readiness must not depend on GPU engines that start on demand.
-        return {"status": "ready", "service": "local-inference-gateway", "managed": bool(config.get("managed"))}
+        return {"status": "ready", "service": "local-inference-gateway", "managed": bool(config.get("managed")), 'active_backend': active_backend}
 
     @app.get("/v1/models")
     async def models():
+        if unified:
+            data = [{**row, 'object': 'model'} for row in unified]
+            if active_backend == 'pytorch':
+                for row in data:
+                    row['lifecycle'] = 'unloaded'
+            runtime = {}
+            if active_backend == 'pytorch':
+                try:
+                    response = await app.state.client.get(engines['pytorch']['url'].removesuffix('/v1') + '/health', timeout=2)
+                    if response.is_success:
+                        runtime = response.json()
+                        states = {m['id']: m for m in runtime.get('models', [])}
+                        for row in data:
+                            row.update({k: states[row['id']][k] for k in ('lifecycle', 'disk_loads', 'host_resident', 'gpu_resident') if row['id'] in states and k in states[row['id']]})
+                except httpx.HTTPError:
+                    pass
+            return {'object': 'list', 'active_backend': active_backend, 'data': data, 'runtime': runtime}
         # Configured choices remain visible; managed engines start on demand.
         return {"object": "list", "data": [{"id": public, "object": "model", "created": 0,
             "owned_by": engine, "backend": engine, "precision": engines[engine].get("precision", "backend default"),
@@ -194,6 +244,11 @@ def create_gateway(config, transport=None):
             return JSONResponse({"error": {"message": "Expected a JSON chat request with a model.",
                                             "code": "invalid_request_error"}}, status_code=400)
         public = body["model"]
+        if unified:
+            try:
+                resolve_model(public, unified)
+            except ValueError as exc:
+                return JSONResponse({'error': {'message': str(exc), 'code': 'unsupported_model_configuration'}}, status_code=400)
         if public not in routes:
             return JSONResponse({"error": {"message": "Unknown model.", "code": "model_not_found"}}, status_code=404)
         engine, native = routes[public]
@@ -330,8 +385,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("inference/engines.example.json"))
     parser.add_argument("--port", type=int, default=1235)
+    parser.add_argument('--backend', choices=('pytorch', 'vllm', 'trtllm'))
     args = parser.parse_args()
-    uvicorn.run(create_gateway(json.loads(args.config.read_text(encoding="utf-8"))), host="127.0.0.1", port=args.port)
+    config = json.loads(args.config.read_text(encoding='utf-8'))
+    config['active_backend'] = args.backend or launch_settings()['backend']
+    uvicorn.run(create_gateway(config), host="127.0.0.1", port=args.port)
 
 
 if __name__ == "__main__":

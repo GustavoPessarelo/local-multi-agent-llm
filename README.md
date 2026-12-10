@@ -1097,13 +1097,15 @@ cd ..
 The local gateway (`python -m inference.gateway`) keeps `/v1/models` and
 `/v1/chat/completions`, including streaming, cancellation and usage. Configure
 loopback engine endpoints and public-to-native model IDs in
-`inference/engines.example.json`. The existing conversation and per-agent model
-selectors expose `pytorch/…`, `vllm/…` and `trtllm/…` choices. Original Qwen IDs
-remain PyTorch aliases. With `managed: true`, the gateway reuses a ready engine
-or stops project-owned engine processes (including native workers) before
-starting the requested engine. Requests hold lifecycle leases through response
-completion, so switching waits for active inference and preserves same-engine
-batching. `/v1/backends/ensure` streams startup progress into the application's
+`inference/engines.example.json`. Run `scripts/dev.ps1 -Backend pytorch`,
+`-Backend vllm` or `-Backend trtllm`; omitting the argument prompts for a backend.
+One backend serves every agent until shutdown. Inactive project-owned engines
+are stopped. Changing the backend requires `scripts/stop.ps1` first.
+The application shows the active backend and a unified checkpoint/precision
+catalog. Legacy qualified model IDs remain accepted when their precision matches;
+legacy per-agent backend fields are ignored. Unsupported model/precision choices
+are explicit errors, never substitutes. Requests hold lifecycle leases through
+response completion. `/v1/backends/ensure` streams startup progress into the application's
 execution trace before tokenization. `/health` includes lifecycle status.
 The manager reuses the Windows optimized registry/KV launch configuration and
 the existing `~/venvs/vllm` and `~/venvs/trtllm` environments in Ubuntu-24.04.
@@ -1111,6 +1113,32 @@ Logs are in `.logs/managed-ENGINE.log`. Startup waits up to 600 seconds; failed
 startup reports its error and cleans up workers. TensorRT-LLM 7B still requires
 a validated launch configuration. Set `managed: false` for externally managed
 services. Backend and precision are never silently substituted.
+
+Managed PyTorch startup reads the existing `data/inference/multi-models-live.json`
+unchanged and preloads CPU masters within the 32 GiB shared host budget. GPU
+activation remains on demand, using packed transfers, graph-prefetch scheduling
+and pooled KV caching. GPU eviction preserves prepared CPU weights. Idle transfer
+and KV buffers and allocator segments are reclaimed before large slab activation;
+failed/cancelled invocation ownership and precision pins are explicitly released.
+Reusable immutable KV prefixes remain bounded by the existing cache budgets.
+Per-model context limits are configured in `inference/context-limits.json` (4096
+for the three local Qwen models); they are clamped to model architecture limits
+and activation still admits KV/workspace against memory budgets. Context compaction
+archives whole redundant failure exchanges, retains valid tool pairs and protects
+the original objective and delegated task. Full originals remain in saved artifacts.
+
+Startup prints actual preload states. The chat's model/memory details show current
+snapshots, and execution details include per-request host/GPU hits, disk loads,
+switch time and measured memory. `.logs/model-lifecycle.json` records transitions
+between unloaded, disk loading, RAM resident, GPU transfer and GPU resident.
+
+Native limitations: vLLM and TensorRT-LLM retain engine-owned model/KV management,
+not PyTorch CPU residency. These launchers serve one checkpoint per process;
+supported checkpoint changes require a restart of that selected engine. The
+current unified catalog's 7B NF4 packed representation is not a native BF16
+checkpoint and is rejected on native backends. Native 0.5B is not configured,
+TensorRT-LLM 7B remains unsupported here, and native context stays at its configured
+2048-token limit. Native RAM preloading/residency is not implemented or claimed.
 
 Keep the Windows `.venv-inference` unchanged. The successful manual vLLM
 installation uses **Ubuntu 24.04 on WSL2, Python 3.12**, a **user-owned virtual
@@ -1396,10 +1424,10 @@ seconds. Errors and unavailable inference services still produce explicit failed
 runs rather than successful placeholder answers.
 
 The existing playbook editor now exposes name, description, system prompt,
-backend, public model ID, temperature, generation token limit, precision role and
+backend-independent model ID, temperature, generation token limit, precision role and
 available tools per agent. Root selection, node dragging, directed permission
-edges, version restore/save and JSON import/export are available. A model must
-belong to its selected backend. Legacy settings are preserved, and the seed
+edges, version restore/save and JSON import/export are available. A model's exact
+precision must be supported by the global backend. Legacy settings are preserved, and the seed
 command creates missing demo versions without replacing user-edited versions.
 The editable **Collaborative agents** template contains root, analyst, implementer
 and reviewer. Edges grant permissions; no call sequence or reviewer stage is forced.

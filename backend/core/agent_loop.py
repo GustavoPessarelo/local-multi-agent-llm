@@ -68,6 +68,10 @@ class AgentSession:
         self.run.agent_state = self.state
         self.run.save(update_fields=["agent_state"])
 
+    def release(self, frame, status):
+        if not local_llm.release_invocation(frame['id'], f"{self.event_field}:{self.run.id}:{frame['id']}", status):
+            self.emit('inference_release_error', frame, error='Inference service did not acknowledge invocation resource release.')
+
     def check_cancel(self):
         if type(self.run).objects.filter(pk=self.run.pk, cancel_requested=True).exists():
             raise AgentCancelled("Cancelled by user.")
@@ -97,14 +101,17 @@ class AgentSession:
     def create_frame(self, agent_id, task, parent):
         node = self.nodes[agent_id]
         model = node.get("model") or self.default_model
-        backend, precision = node.get("backend", ""), "backend default"
-        if backend:
-            if self.model_catalog is None:
-                self.model_catalog = local_llm.list_models().get("data", [])
-            info = next((m for m in self.model_catalog if m["id"] == model), None)
-            if not info or (info.get("backend") or info.get("owned_by")) != backend:
-                raise ValueError(f"Model {model!r} is not configured on backend {backend!r}. Select a matching public model ID.")
-            precision = info.get("precision") or precision
+        if self.model_catalog is None:
+            self.model_catalog = local_llm.list_models().get('data', [])
+        info = next((m for m in self.model_catalog if model == m['id'] or model in m.get('aliases', [])), None)
+        if not info:
+            raise ValueError(f'Model {model!r} is not in the active backend model catalog.')
+        if info.get('supported') is False:
+            raise ValueError(info['unsupported_reason'])
+        if model.startswith(('vllm/', 'trtllm/')) and info.get('precision', 'bfloat16') != 'bfloat16':
+            raise ValueError('Legacy native BF16 selection cannot be silently converted to ' + info['precision'])
+        model = info['id']
+        backend, precision = info.get('backend', 'local'), info.get('precision', 'backend default')
         frame = {"id": uuid4().hex, "agent_id": agent_id, "parent_id": parent["id"] if parent else None,
                  "depth": parent["depth"] + 1 if parent else 0, "task": task, "iterations": 0,
                  "status": "running", "pending_calls": [], "next_call": 0, "children": {},
@@ -277,13 +284,46 @@ class AgentSession:
         # complete protocol pairs; full originals remain in durable artifacts.
         for _ in range(32):
             self.check_cancel()
+            # Remove only obsolete corrections and entire duplicate failure
+            # exchanges. Never leave an assistant call without its tool result.
+            messages = frame['messages']
+            corrections = [i for i, m in enumerate(messages) if m['role'] == 'user' and
+                           (m.get('content', '').startswith('No tool was executed:') or m.get('content', '').startswith('Your last generation was rejected'))]
+            remove = set(corrections[:-1])
+            seen_failures = set()
+            for i, message in enumerate(messages):
+                calls = message.get('tool_calls') if message['role'] == 'assistant' else None
+                if not calls:
+                    continue
+                block = messages[i + 1:i + 1 + len(calls)]
+                if {m.get('tool_call_id') for m in block if m['role'] == 'tool'} != {c['id'] for c in calls}:
+                    continue
+                try:
+                    results = [json.loads(m['content']) for m in block]
+                    if not all(r.get('status') in {'failed', 'budget_exhausted'} for r in results):
+                        continue
+                    signature = json.dumps([(c['function'], compact_error(r.get('error', ''))) for c, r in zip(calls, results)], sort_keys=True)
+                    if signature in seen_failures:
+                        remove.update(range(i, i + len(calls) + 1))
+                    seen_failures.add(signature)
+                except (ValueError, TypeError, AttributeError):
+                    continue
+            if remove:
+                reference = f'archive{len(self.state["artifacts"]) + 1}'
+                self.state['artifacts'][reference] = [m for i, m in enumerate(messages) if i in remove]
+                remap = {i: n for n, i in enumerate(i for i in range(len(messages)) if i not in remove)}
+                frame['messages'] = [m for i, m in enumerate(messages) if i not in remove]
+                frame['optional_context'] = [remap[i] for i in frame.get('optional_context', []) if i in remap]
+                frame['context_references'] = {str(remap[int(i)]): ref for i, ref in frame.get('context_references', {}).items() if int(i) in remap}
+                self.emit('context_compacted', frame, reference=reference, message='Archived redundant failures and obsolete corrections; complete tool pairs retained.')
+                self.save()
             counts = local_llm.count_chat_tokens(frame["model"], frame["messages"], tools=definitions, tool_choice=choice)
             if counts["prompt_tokens"] + maximum <= counts["context_limit"]:
                 frame["context_counts"] = counts
                 return
             candidates = [i for i, m in enumerate(frame["messages"]) if
                           (i in frame.get("optional_context", []) or m["role"] == "tool")
-                          and len(m.get("content") or "") > 80]
+                          and len(m.get("content") or "") > (512 if m['role'] == 'tool' else 80)]
             if not candidates:
                 raise ValueError("Original objective, current task and complete tool pairs exceed the rendered context budget.")
             index = max(candidates, key=lambda i: len(frame["messages"][i]["content"]))
@@ -293,7 +333,7 @@ class AgentSession:
             self.state["artifacts"].setdefault(reference, message["content"])
             original = self.state["artifacts"][reference]
             size = max(0, len(message["content"]) // 2 - 45)
-            message["content"] = original[:size] + f"\n[Shortened for context; full persisted result: {reference}]"
+            message["content"] = original[:size // 2] + f"\n[Shortened for context; full persisted result: {reference}]\n" + (original[-size // 2:] if size >= 2 else '')
             self.emit("context_compacted", frame, reference=reference, promptTokens=counts["prompt_tokens"])
             self.save()
         raise ValueError("Unable to admit context within the configured model token limit.")
@@ -428,10 +468,12 @@ def run_agent(agent, task, session, parent=None, invocation_id=None):
         frame["status"] = "cancelled"
         session.save()
         session.emit("agent_cancelled", frame, status="cancelled")
+        session.release(frame, 'cancelled')
         raise
     except Exception as exc:
         result = AgentResult("", "failed", frame["id"], str(exc))
     frame["result"], frame["status"] = asdict(result), result.status
+    session.release(frame, result.status)
     if result.answer:
         session.state["findings"].append({"agent_id": agent, "invocation_id": frame["id"],
                                            "answer": result.answer, "status": result.status})

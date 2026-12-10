@@ -31,11 +31,17 @@
     <header class="topbar">
       <div class="title-block"><small>{{ project?.name || 'Projeto local' }} / CONVERSA</small><input class="title-input" [(ngModel)]="editingConversationTitle" (keydown)="titleKeydown($event)" (blur)="renameConversation()" [disabled]="!conversation || busy"></div>
       <div class="top-actions chat-controls">
+        <span class="version">Backend: {{ activeBackend }}</span>
         <select [ngModel]="selectedChatFlowId" (ngModelChange)="selectChatFlow($event)" [disabled]="busy" aria-label="Playbook da conversa" title="Playbook salvo"><option [ngValue]="null" disabled>Selecione um playbook salvo</option><option *ngFor="let flow of flows" [ngValue]="flow.id">{{ flow.name }}</option></select>
         <span class="version" *ngIf="chatFlow">{{ chatFlow.name }} · v{{ chatFlow.activeVersion }}</span>
       </div>
     </header>
     <div class="messages">
+      <details><summary (click)="refreshCatalog()">Modelos e memória · {{ activeBackend }}</summary>
+        <p *ngFor="let item of modelInfo">{{ item.id }} · {{ item.precision }} · {{ item.lifecycle || (item.supported === false ? item.unsupported_reason : 'Estado nativo gerido pelo backend') }} · Disk loads: {{ item.disk_loads ?? '—' }}</p>
+        <p *ngIf="residencyMemory as memory">Pesos em RAM: {{ memory.host_weight_bytes / 1048576 | number:'1.0-0' }} MiB · GPU alocada: {{ memory.allocated_bytes / 1048576 | number:'1.0-0' }} MiB · GPU reservada: {{ memory.reserved_bytes / 1048576 | number:'1.0-0' }} MiB</p>
+        <pre>{{ residencyCounters | json }}</pre><button class="secondary" (click)="refreshCatalog()">Atualizar estado</button>
+      </details>
       <article class="message" *ngFor="let message of messages" [class.user]="message.role==='user'" [class.tool]="message.role==='tool'"><div class="avatar">{{ message.role==='user' ? 'EU' : message.role==='tool' ? 'T' : 'AI' }}</div><div class="bubble"><b>{{ message.role==='user' ? 'Você' : message.role==='tool' ? 'Tool local' : !message.content ? 'Root preparando resposta…' : message.metadata?.['traceStatus'] && message.metadata?.['traceStatus']!=='completed' ? 'Resposta parcial do root' : 'Resposta final do root' }}</b><div *ngIf="message.role==='assistant'; else plainMessage" class="markdown" [innerHTML]="message.content | markdown"></div><ng-template #plainMessage><pre>{{ message.content }}</pre></ng-template><button class="trace-link" *ngIf="message.role==='assistant' && messageRunId(message)" (click)="openMessageTrace(message)"><span>⌁</span><span><small>RASTREABILIDADE</small>{{ messageTraceLabel(message) }}</span><i>›</i></button></div></article>
       <div class="empty hero" *ngIf="!messages.length"><span class="hero-mark">◆</span><h2>O que vamos construir?</h2><p>Escolha um playbook salvo e converse usando seus agentes e modelos locais.</p><div class="chips"><span>100% local</span><span>Flows versionados</span><span>Stop real</span></div></div>
     </div>
@@ -81,8 +87,8 @@
           <label>Agente selecionado<select [ngModel]="node.id" (ngModelChange)="selectNodeById($event)"><option *ngFor="let item of graph.nodes" [value]="item.id">{{ item.name }}</option></select></label><div class="panel-title"><span>AGENTE</span><button class="icon-danger" (click)="removeNode(node)">×</button></div>
           <label>Nome<input [(ngModel)]="node.name" (ngModelChange)="refresh()"></label>
           <label>Descrição<textarea [(ngModel)]="node.description" (ngModelChange)="refresh()" rows="2"></textarea></label>
-          <label>Backend<select [(ngModel)]="node.backend" (ngModelChange)="changeNodeBackend(node)"><option value="">Rota do modelo configurado</option><option *ngFor="let backend of backends()" [value]="backend">{{ backend }}</option><option *ngIf="node.backend && !backends().includes(node.backend)" [value]="node.backend">{{ node.backend }}</option></select></label>
-          <label>Modelo<select [(ngModel)]="node.model" (ngModelChange)="refresh()"><option value="" disabled>Selecione um modelo (obrigatório)</option><option *ngFor="let item of nodeModels(node)" [value]="item">{{ item }}</option><option *ngIf="node.model && !nodeModels(node).includes(node.model)" [value]="node.model">{{ node.model }}</option></select></label>
+          <p>Backend global: {{ activeBackend }}</p>
+          <label>Modelo<select [(ngModel)]="node.model" (ngModelChange)="refresh()"><option value="" disabled>Selecione um modelo (obrigatório)</option><option *ngFor="let item of nodeModels(node)" [value]="item" [disabled]="modelUnsupported(item)">{{ modelLabel(item) }}</option><option *ngIf="node.model && !nodeModels(node).includes(node.model)" [value]="node.model">{{ node.model }}</option></select></label>
           <div class="agent-generation"><label>Temperatura<input type="number" min="0" max="2" step="0.1" [(ngModel)]="node.temperature" (ngModelChange)="refresh()" placeholder="0.2"></label><label>Limite de geração (tokens)<input type="number" min="1" [(ngModel)]="node.maxTokens" (ngModelChange)="refresh()" placeholder="Padrão do serviço"></label></div>
           <label>Papel de precisão (opcional)<input [(ngModel)]="node.precisionRole" (ngModelChange)="refresh()" placeholder="routing, coding, reasoning" maxlength="80"></label>
           <label>System prompt<textarea [(ngModel)]="node.systemPrompt" (ngModelChange)="refresh()" rows="7"></textarea></label>

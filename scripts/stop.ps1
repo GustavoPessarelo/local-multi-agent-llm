@@ -91,6 +91,10 @@ try {
     Write-Host 'Stopping PyTorch...'
     & $inferencePython -m inference.managed_process stop pytorch
     if ($LASTEXITCODE -ne 0) { $failed = $true; Write-Warning 'PyTorch shutdown failed.' }
+    else {
+        $residencySnapshot = Join-Path $projectRoot '.logs\model-lifecycle.json'
+        if (Test-Path -LiteralPath $residencySnapshot) { Remove-Item -LiteralPath $residencySnapshot -Force }
+    }
 
     # Avoid starting WSL just to stop engines if it is already stopped.
     $distro = 'Ubuntu-24.04'

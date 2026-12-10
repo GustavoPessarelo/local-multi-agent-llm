@@ -30,6 +30,7 @@ export function buildExecutionTree(events: RunEvent[]): Invocation[] {
     if (event.type === 'inference_metrics') {
       node.precision = event.metrics?.model?.precision ?? node.precision;
       node.model = event.metrics?.precision_selection?.selected_variant ?? node.model;
+      node.entries.push({key: String(event.id), event});
       continue;
     }
     if (event.type === 'assistant_response' && typeof event.message === 'object') {

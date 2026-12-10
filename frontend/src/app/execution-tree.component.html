@@ -24,6 +24,10 @@
               <p *ngSwitchCase="'agent_cancelled'">Execução cancelada.</p>
               <p *ngSwitchCase="'context_compacted'">Contexto reduzido para o limite do modelo; conteúdo completo persistido.</p>
               <p *ngSwitchCase="'backend_status'">{{ event.message }}</p>
+              <details *ngSwitchCase="'inference_metrics'"><summary>Residência e memória medidas</summary>
+                <p *ngIf="event.metrics?.residency as residency">Disk loads: {{ residency.disk_loads_for_model }} · Host cache hit: {{ residency.host_cache_hit }} · GPU cache hit: {{ residency.gpu_cache_hit }} · Troca: {{ residency.model_switch_ms | number:'1.1-1' }} ms</p>
+                <p *ngIf="event.metrics?.peak_process_rss_bytes !== undefined">RAM pico: {{ (event.metrics?.peak_process_rss_bytes ?? 0) / 1048576 | number:'1.0-0' }} MiB · GPU pico (dispositivo): {{ (event.metrics?.peak_device_used_bytes ?? 0) / 1048576 | number:'1.0-0' }} MiB</p>
+              </details>
               <p *ngSwitchCase="'tool_recovery'">Recuperação: {{ event.message }}</p>
               <p *ngSwitchCase="'delegation_blocked'">Delegação idêntica não repetida sem novas informações.</p>
             </ng-container>

@@ -31,6 +31,15 @@ def list_models() -> dict:
     return response.json()
 
 
+def release_invocation(invocation_id, session_id, status):
+    try:
+        response = httpx.post(f'{base_url()}/invocations/release', json={
+            'invocation_id': invocation_id, 'session_id': session_id, 'status': status}, timeout=10)
+        return response.is_success or response.status_code in {404, 405}
+    except httpx.HTTPError:
+        return False
+
+
 def _inference_headers(run_id, agent_id, successors, on_metrics, graph_id=None, route_protocol=False, session_id=None, agent_role=None):
     headers = {}
     if run_id is not None:
@@ -214,6 +223,9 @@ def ensure_model_backend(model, *, on_status=None, should_cancel=None):
     with httpx.stream("POST", f"{base_url()}/backends/ensure", json={"model": model}, timeout=660) as response:
         if response.status_code in {404, 405}:
             return
+        if response.is_error:
+            response.read()
+            raise RuntimeError(response.json().get('error', {}).get('message', response.text))
         response.raise_for_status()
         ready = False
         for line in response.iter_lines():

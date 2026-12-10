@@ -43,6 +43,12 @@ class RecursiveAgentsTests(TestCase):
         self.ensure = patch('core.local_llm.ensure_model_backend')
         self.ensure.start()
         self.addCleanup(self.ensure.stop)
+        self.catalog = patch('core.local_llm.list_models', return_value={'data': [{'id': name, 'backend': 'pytorch'} for name in ('root-model', 'b-model', 'default')]})
+        self.catalog.start()
+        self.addCleanup(self.catalog.stop)
+        self.release = patch('core.local_llm.release_invocation', return_value=True)
+        self.release.start()
+        self.addCleanup(self.release.stop)
 
     def infer(self, outputs, runner=None):
         outputs = iter(outputs)
@@ -249,6 +255,22 @@ class RecursiveAgentsTests(TestCase):
         self.assertTrue(any("X" * 20000 in v for v in session.state["artifacts"].values()))
         self.assertTrue(any(m.get("tool_calls") for m in frame["messages"]))
         self.assertTrue(any(m["role"] == "tool" and m.get("tool_call_id") for m in frame["messages"]))
+
+    def test_compaction_archives_duplicate_failures_as_complete_pairs(self):
+        session = AgentSession(self.run, self.graph, 'default', 'Keep original objective')
+        frame = session.create_frame('root', 'Keep original objective', None)
+        frame['messages'] = session.build_messages(frame)
+        original = deepcopy(frame['messages'])
+        for index in range(3):
+            message = call('b')['message']
+            frame['messages'].append(message)
+            frame['messages'].append({'role': 'tool', 'tool_call_id': message['tool_calls'][0]['id'],
+                'content': json.dumps({'status': 'failed', 'error': 'Same invalid request'})})
+        session.admit(frame, session.registry(frame).definitions(), 'auto', 128)
+        self.assertEqual(sum(m['role'] == 'tool' for m in frame['messages']), 1)
+        self.assertEqual(sum(bool(m.get('tool_calls')) for m in frame['messages']), 1)
+        self.assertEqual(frame['messages'][:len(original)], original)
+        self.assertTrue(session.state['artifacts'])
 
     def test_graph_settings_survive_validation(self):
         graph = deepcopy(self.graph)

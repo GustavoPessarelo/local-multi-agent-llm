@@ -1,5 +1,12 @@
 ﻿# Start Local Agent Studio. Run from any directory.
+param([ValidateSet('pytorch','vllm','trtllm')][string]$Backend)
 $ErrorActionPreference = 'Stop'
+if (-not $Backend) {
+    $Backend = (Read-Host 'Inference backend: pytorch, vllm or trtllm [pytorch]').Trim().ToLowerInvariant()
+    if (-not $Backend) { $Backend = 'pytorch' }
+    if ($Backend -notin @('pytorch','vllm','trtllm')) { throw 'Unsupported inference backend.' }
+}
+$Backend = $Backend.ToLowerInvariant()
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $pythonExe = Join-Path $projectRoot '.venv314\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonExe)) {
@@ -63,16 +70,22 @@ try {
 
     # The managed gateway can be ready without a loaded GPU model.
     $gateway = Get-Health 'http://127.0.0.1:1235/health/live'
+    if ($gateway -and $gateway.active_backend -ne $Backend) { throw 'A different backend is running. Run scripts/stop.ps1 before changing the global backend.' }
+    @{backend=$Backend} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $logRoot 'inference-launch.json') -Encoding utf8
     if (-not $gateway -or $gateway.service -ne 'local-inference-gateway') {
         if (Get-NetTCPConnection -LocalPort 1235 -State Listen -ErrorAction SilentlyContinue) {
             throw 'Port 1235 is occupied by another service. Stop the old service first.'
         }
-        Start-ServiceProcess 'gateway' $inferencePython @('-u','-m','inference.gateway','--config','inference/engines.example.json','--port','1235') $projectRoot
+        Start-ServiceProcess 'gateway' $inferencePython @('-u','-m','inference.gateway','--config','inference/engines.example.json','--port','1235','--backend',$Backend) $projectRoot
     }
     Wait-Ready 'gateway' {
         $h = Get-Health 'http://127.0.0.1:1235/health/live'
         [bool]($h -and $h.status -eq 'ready' -and $h.service -eq 'local-inference-gateway')
     }
+
+    Write-Host "Preparing global backend: $Backend (PyTorch preloads CPU masters within its RAM budget)..."
+    & $inferencePython -u -m inference.startup
+    if ($LASTEXITCODE -ne 0) { throw "Backend/model startup failed. See $logRoot\managed-$Backend.log" }
 
     $django = Get-Health 'http://127.0.0.1:8000/api/health'
     if (-not $django) {
@@ -109,7 +122,7 @@ try {
     } 120
 
     Write-Host "`nLocal Agent Studio: http://127.0.0.1:4200" -ForegroundColor Cyan
-    Write-Host 'Inference engines start automatically when requested.'
+    Write-Host "Global inference backend: $Backend. Other backends remain stopped."
     Write-Host "Logs: $logRoot"
     Write-Host 'To stop: .\scripts\stop.ps1'
 } finally {

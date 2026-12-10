@@ -36,6 +36,9 @@ export class AppComponent implements OnInit, OnDestroy {
   tools: Tool[] = [];
   models: string[] = [];
   modelInfo: ModelInfo[] = [];
+  activeBackend = '';
+  residencyCounters: Record<string, number> = {};
+  residencyMemory: {host_weight_bytes: number; allocated_bytes: number; reserved_bytes: number} | null = null;
   messages: ChatMessage[] = [];
   flows: Flow[] = [];
   flowTemplates: FlowTemplate[] = [];
@@ -152,7 +155,11 @@ export class AppComponent implements OnInit, OnDestroy {
     this.flowTemplates = templates.templates;
     this.selectedTool = this.tools[0]?.name ?? '';
     try {
-      this.modelInfo = (await this.api.models()).data;
+      const catalog = await this.api.models();
+      this.modelInfo = catalog.data;
+      this.activeBackend = catalog.active_backend ?? catalog.data[0]?.backend ?? 'local';
+      this.residencyCounters = catalog.runtime?.counters ?? {};
+      this.residencyMemory = catalog.runtime?.memory ?? null;
       this.models = this.modelInfo.map(item => item.id).filter(id => !id.toLowerCase().includes('embed'));
       const preferred = localStorage.getItem('local-agent-model');
       if (preferred && this.models.includes(preferred)) this.model = preferred;
@@ -296,6 +303,13 @@ export class AppComponent implements OnInit, OnDestroy {
     if (!this.chatFlow || !graph || !this.chatFlow.activeVersion || !graph.nodes.some(n => n.id === graph.rootId))
       return 'Selecione um playbook salvo antes de enviar.';
     if (graph.nodes.some(n => !n.model?.trim())) return 'Configure o modelo de cada agente e salve uma versão do playbook.';
+    for (const node of graph.nodes) {
+      const info = this.modelInfo.find(m => m.id === node.model || m.aliases?.includes(node.model!));
+      if (info?.supported === false) return info.unsupported_reason ?? 'Modelo indisponível no backend global.';
+      if (node.model?.startsWith('vllm/') || node.model?.startsWith('trtllm/')) {
+        if (info && info.precision !== 'bfloat16') return 'A seleção nativa BF16 salva não pode ser convertida silenciosamente. Selecione um modelo explícito.';
+      }
+    }
     return '';
   }
 
@@ -461,6 +475,18 @@ export class AppComponent implements OnInit, OnDestroy {
     this.generationStatus = '';
     this.streamController = undefined;
     if (!this.messages[this.messages.length - 1]?.content && this.messages[this.messages.length - 1]?.role === 'assistant') this.messages = this.messages.slice(0, -1);
+    this.render();
+    void this.refreshCatalog();
+  }
+
+  async refreshCatalog() {
+    try {
+      const catalog = await this.api.models();
+      this.modelInfo = catalog.data;
+      this.activeBackend = catalog.active_backend ?? this.activeBackend;
+      this.residencyCounters = catalog.runtime?.counters ?? {};
+      this.residencyMemory = catalog.runtime?.memory ?? null;
+    } catch (error) { this.fail(error); }
     this.render();
   }
 
@@ -628,13 +654,9 @@ export class AppComponent implements OnInit, OnDestroy {
     } catch (error) { this.fail(error); this.finishBusy(); }
   }
 
-  backends() { return [...new Set(this.modelInfo.map(m => m.backend || m.owned_by || 'local'))]; }
-  nodeModels(node: FlowNode) { return this.modelInfo.filter(m => !node.backend || (m.backend || m.owned_by || 'local') === node.backend).map(m => m.id); }
-  changeNodeBackend(node: FlowNode) {
-    const models = this.nodeModels(node);
-    if (node.backend && !models.includes(node.model || this.model)) node.model = models[0] ?? '';
-    this.render();
-  }
+  nodeModels(node: FlowNode) { return this.modelInfo.map(m => m.id); }
+  modelLabel(id: string) { const item = this.modelInfo.find(m => m.id === id); return `${id} · ${item?.precision ?? ''}${item?.supported === false ? ' · indisponível neste backend' : ''}`; }
+  modelUnsupported(id: string) { return this.modelInfo.find(m => m.id === id)?.supported === false; }
   toggleNodeTool(node: FlowNode, name: string) { node.tools = this.toggle(node.tools ?? this.enabledTools, name); this.render(); }
   exportGraph() {
     const blob = new Blob([JSON.stringify(this.graph, null, 2)], {type: 'application/json'});
@@ -1025,7 +1047,13 @@ export class AppComponent implements OnInit, OnDestroy {
   private newNode(x: number, y: number, name = `Agente ${this.graph.nodes.length + 1}`): FlowNode { return {id: `agent-${Date.now()}-${Math.floor(Math.random() * 1000)}`, name, x, y, model: '', description: '', backend: '', temperature: 0.2, maxTokens: null, tools: [], systemPrompt: 'Você é um agente local especializado. Resolva a tarefa com precisão.'}; }
   private copyGraph(graph: FlowGraph): FlowGraph {
     const copy = JSON.parse(JSON.stringify(graph)) as FlowGraph;
-    copy.nodes.forEach(node => { node.model ??= ''; node.backend ??= ''; node.description ??= ''; node.temperature ??= 0.2; node.maxTokens ??= null; });
+    copy.nodes.forEach(node => {
+      node.model ??= '';
+      const info = this.modelInfo.find(m => m.id === node.model || m.aliases?.includes(node.model!));
+      const legacyNative = node.model.startsWith('vllm/') || node.model.startsWith('trtllm/');
+      if (info && (!legacyNative || info.precision === 'bfloat16')) node.model = info.id;
+      node.description ??= ''; node.temperature ??= 0.2; node.maxTokens ??= null;
+    });
     return copy;
   }
   private render() { this.changeDetector.detectChanges(); }

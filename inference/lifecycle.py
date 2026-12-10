@@ -106,7 +106,7 @@ class BackendManager:
                     with anyio.CancelScope(shield=True):
                         await self.process('stop', engine)
                     raise
-            await self.status(engine, 'ready', f'{engine} backend ready; model weights are prepared on generation.'
+            await self.status(engine, 'ready', f'{engine} backend ready; CPU preload complete. GPU activation is on demand.'
                 if engine == 'pytorch' else f'{engine} backend and model are ready.', emit)
             self.active += 1
         try:

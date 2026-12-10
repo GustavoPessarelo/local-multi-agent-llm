@@ -96,6 +96,8 @@ def stop(engine):
                 time.sleep(.1)
         if any(alive(pid) for pid in owned):
             raise RuntimeError('Managed native workers did not exit.')
+    if engine == 'pytorch':
+        (ROOT / '.logs/model-lifecycle.json').unlink(missing_ok=True)
     # CUDA allocations are released by process exit, including native workers.
 
 
@@ -103,7 +105,10 @@ def start(engine, size):
     if processes(engine):
         return
     if engine == 'pytorch':
+        (ROOT / '.logs/model-lifecycle.json').unlink(missing_ok=True)
+    if engine == 'pytorch':
         command = [str(ROOT / '.venv-inference/Scripts/python.exe'), '-m', 'inference.server',
+            '--preload', '--context-limits', 'inference/context-limits.json',
             '--registry', 'data/inference/multi-models-live.json', '--port', '1237',
             '--gpu-budget-mib', '8192', '--host-budget-mib', '32768', '--transfer-mode', 'packed',
             '--pinned-budget-mib', '12288', '--prefetch-depth', '1', '--residency-policy', 'graph-prefetch',

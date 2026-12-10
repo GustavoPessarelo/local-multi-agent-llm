@@ -93,10 +93,10 @@ class ChatStream(StreamingResponse):
             def emit(text):
                 anyio.from_thread.run(self.sender.send, sse(self.chunk({"content": text})))
 
-            def status(state, message):
+            def status(state, message, model=None):
                 if self.include_metrics:
                     anyio.from_thread.run(self.sender.send, sse({"local_status": {
-                        "state": state, "message": message, "model": self.chunk()["model"]}}))
+                        "state": state, "message": message, "model": model or self.chunk()["model"]}}))
             emit.status = status
 
             try:
@@ -188,6 +188,8 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
     async def lifespan(app):
         if manage_backend:
             await anyio.to_thread.run_sync(backend.load)
+            if getattr(backend, 'preload_on_start', False):
+                await anyio.to_thread.run_sync(backend.preload)
         try:
             yield
         finally:
@@ -216,7 +218,14 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
 
     @app.get("/health")
     async def health():
-        return {"status": "ready", **backend.capabilities(), "memory": await anyio.to_thread.run_sync(backend.memory_stats)}
+        return {"status": "ready", 'service_pid': os.getpid(), **backend.capabilities(), "memory": await anyio.to_thread.run_sync(backend.memory_stats)}
+
+    @app.post('/v1/invocations/release')
+    async def release_invocation(request: Request):
+        body = await request.json()
+        if hasattr(backend, 'release_invocation'):
+            return await anyio.to_thread.run_sync(backend.release_invocation, body['invocation_id'], body.get('session_id'), body.get('status'))
+        return {'released': True, 'scope': 'request resources only'}
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request, body: ChatRequest):
@@ -419,6 +428,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     baseline_args(parser)
     parser.add_argument("--registry", type=Path, help="JSON model registry configuration")
+    parser.add_argument('--preload', action='store_true')
+    parser.add_argument('--context-limits', type=Path)
     parser.add_argument("--weight-precision", choices=("bfloat16", "int8", "int4", "nf4"), default="bfloat16")
     parser.add_argument("--quantization-method", choices=("torchao", "bitsandbytes"))
     parser.add_argument("--quantization-group-size", type=int, default=128)
@@ -462,7 +473,9 @@ def main():
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
             args.residency_policy, args.metrics, transfers, scheduler_options, kv_options=kv_options,
             attention_kernel=args.attention_kernel,
+            context_limits=json.loads(args.context_limits.read_text()) if args.context_limits else None,
         )
+        backend.preload_on_start = args.preload
     elif transfers is not None or args.kv_cache or args.weight_precision != "bfloat16" or args.precision_overrides:
         from .registry import ModelRegistry, ModelSpec
         from .quantization import QuantizationConfig
