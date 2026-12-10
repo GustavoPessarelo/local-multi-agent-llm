@@ -309,7 +309,7 @@ def run_agent(agent, task, session, parent=None, invocation_id=None):
                         graph_id=str(session.run.flow_version_id) if session.run.flow_version_id else None,
                         invocation_id=frame["id"], parent_invocation_id=frame["parent_id"], successors=session.hints(frame),
                         agent_role=node.get("precisionRole"), temperature=node.get("temperature", 0.2), max_tokens=maximum,
-                        on_metrics=metrics)) as stream:
+                        on_metrics=metrics, on_status=lambda status: session.emit("backend_status", frame, **status))) as stream:
                     responses = list(stream)
             except local_llm.InferenceProtocolError as exc:
                 session.check_cancel()

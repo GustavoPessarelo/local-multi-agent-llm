@@ -165,6 +165,11 @@ def create_gateway(config, transport=None):
         return {"status": "ready" if "ready" in status.values() else "unavailable", "engines": status,
                 "lifecycle": app.state.backends.states}
 
+    @app.get("/health/live")
+    async def live():
+        # Service readiness must not depend on GPU engines that start on demand.
+        return {"status": "ready", "service": "local-inference-gateway", "managed": bool(config.get("managed"))}
+
     @app.get("/v1/models")
     async def models():
         # Configured choices remain visible; managed engines start on demand.

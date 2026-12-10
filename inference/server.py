@@ -22,8 +22,6 @@ from .backend import (
     BASELINE_MODEL, BASELINE_REVISION, LARGE_MODEL, LARGE_REVISION,
     CapacityError, GenerationOptions, InferenceBackend, ModelKey, RequestTrace,
 )
-from .scheduling import SchedulerOptions, validate_successors
-from .kv_cache import KVOptions
 from . import structured
 
 
@@ -94,6 +92,12 @@ class ChatStream(StreamingResponse):
         async with self.sender:
             def emit(text):
                 anyio.from_thread.run(self.sender.send, sse(self.chunk({"content": text})))
+
+            def status(state, message):
+                if self.include_metrics:
+                    anyio.from_thread.run(self.sender.send, sse({"local_status": {
+                        "state": state, "message": message, "model": self.chunk()["model"]}}))
+            emit.status = status
 
             try:
                 result = await self.run_chat(emit)
@@ -215,6 +219,7 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request, body: ChatRequest):
+        from .scheduling import validate_successors
         if hasattr(backend, "resolve"):
             try:
                 target = backend.resolve(body.model)
@@ -263,8 +268,11 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
 
         async def run_chat(emit=None):
             async with generation_slot:
-                result = await anyio.to_thread.run_sync(target.generate, prompt, options, trace, cancelled,
-                                                       None if is_structured else emit)
+                status_options = {}
+                if hasattr(target, "registry") and emit is not None:
+                    status_options["on_status"] = emit.status
+                result = await anyio.to_thread.run_sync(lambda: target.generate(prompt, options, trace, cancelled,
+                                                       None if is_structured else emit, **status_options))
                 if is_structured and not cancelled.is_set():
                     result.assistant_message, result.finish_reason = structured.parse(
                         result.text, result.finish_reason, mode, body.tools or [], body.tool_choice)
@@ -387,6 +395,8 @@ def baseline_backend(args):
 
 
 def main():
+    from .scheduling import SchedulerOptions
+    from .kv_cache import KVOptions
     parser = argparse.ArgumentParser(description=__doc__)
     baseline_args(parser)
     parser.add_argument("--registry", type=Path, help="JSON model registry configuration")

@@ -914,7 +914,7 @@ uma nova versão do flow é criada.
 
 ## 7. Iniciar a aplicação
 
-Deixe o modelo carregado e a API local ativa. Na raiz do repositório:
+Na raiz do repositório (não é necessário carregar um modelo primeiro):
 
 ```powershell
 .\scripts\dev.ps1
@@ -925,6 +925,24 @@ O script aplica as migrações, cria/atualiza os flows de demonstração e inici
 - Angular: `http://127.0.0.1:4200`;
 - Django: `http://127.0.0.1:8000`;
 - worker persistente de agentes.
+- gateway de inferência: `http://127.0.0.1:1235/health/live` (pronto mesmo sem engine carregada).
+
+Each service reports readiness or its exit/log details before startup continues.
+Angular runs directly through the installed Node executable. Engine selection
+starts the existing isolated environment automatically; PyTorch backend readiness
+is followed by separate model-loading and generation events in the execution log.
+The local `data/inference/multi-models-live.json` is read as configured, including
+the Qwen 7B NF4 variant; startup never rewrites it.
+
+```powershell
+.\scripts\stop.ps1                 # project services, GPU engines and child processes
+.\scripts\stop.ps1 -ShutdownWsl    # also shut down all WSL distributions to release VM RAM
+.\scripts\stop.ps1 -TerminateWsl   # alternatively terminate Ubuntu-24.04 only
+```
+
+Stopping processes releases their allocations; Windows/display VRAM and other
+applications' memory remain in use. Default shutdown leaves WSL running and
+does not boot it just to inspect stopped engines.
 
 Abra somente:
 

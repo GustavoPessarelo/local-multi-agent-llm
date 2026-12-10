@@ -42,8 +42,17 @@ class BackendManager:
         if engine == 'pytorch':
             command = [sys.executable, '-m', 'inference.managed_process', action, engine, size]
         else:
+            if action in {'status', 'stop'}:
+                running = await anyio.run_process(['wsl', '--list', '--running', '--quiet'], check=False)
+                if running.returncode:
+                    raise RuntimeError('Unable to inspect running WSL distributions.')
+                if b'Ubuntu-24.04' not in running.stdout.replace(b'\x00', b''):
+                    return []  # Status/shutdown must never boot a stopped WSL VM.
             # wslpath handles the checkout location; no shell interpolation.
-            path = await anyio.run_process(['wsl', '-d', 'Ubuntu-24.04', '-e', 'wslpath', '-a', str(ROOT)])
+            with anyio.fail_after(60):
+                path = await anyio.run_process(['wsl', '-d', 'Ubuntu-24.04', '-e', 'wslpath', '-a', str(ROOT)], check=False)
+            if path.returncode:
+                raise RuntimeError('WSL project path resolution failed: ' + path.stderr.decode(errors='replace')[-600:])
             command = ['wsl', '-d', 'Ubuntu-24.04', '--cd', path.stdout.decode().strip(),
                        '-e', 'python3', '-m', 'inference.managed_process', action, engine, size]
         with anyio.fail_after(60):
@@ -81,20 +90,24 @@ class BackendManager:
                     if await self.process('status', other):
                         await self.status(engine, 'stopping', f'Stopping {other} and releasing GPU memory…', emit)
                         await self.process('stop', other)
-                await self.status(engine, 'starting', f'Starting {engine}; loading the local model…', emit)
+                await self.status(engine, 'starting', f'Starting {engine} service…' if engine == 'pytorch'
+                    else f'Starting {engine} and loading its model weights…', emit)
                 try:
                     await self.process('start', engine, '7b' if '7b' in native.lower() else '3b')
                     with anyio.fail_after(600):
                         while not await self.ready(engine, native):
                             if not await self.process('status', engine):
-                                raise RuntimeError(f'{engine} exited during startup. See .logs/managed-{engine}.log.')
+                                log = ROOT / '.logs' / f'managed-{engine}.log'
+                                tail = log.read_text(errors='replace')[-1500:] if log.exists() else 'No engine log was created.'
+                                raise RuntimeError(f'{engine} exited during startup. {tail}')
                             await anyio.sleep(1)
                 except BaseException:
                     # Finish startup cleanup even after the requesting client disconnects.
                     with anyio.CancelScope(shield=True):
                         await self.process('stop', engine)
                     raise
-            await self.status(engine, 'ready', f'{engine} is ready.', emit)
+            await self.status(engine, 'ready', f'{engine} backend ready; model weights are prepared on generation.'
+                if engine == 'pytorch' else f'{engine} backend and model are ready.', emit)
             self.active += 1
         try:
             yield

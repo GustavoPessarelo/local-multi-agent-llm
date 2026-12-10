@@ -106,7 +106,7 @@ class RegistryModel:
     def encode(self, messages):
         return self.entry.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
 
-    def generate(self, prompt, options, trace, cancelled, emit=None):
+    def generate(self, prompt, options, trace, cancelled, emit=None, on_status=None):
         if self.registry.precision_policy and self.model_id in self.registry.precision_policy.config:
             with self.registry.lock:
                 selected_at = perf_counter()
@@ -116,7 +116,7 @@ class RegistryModel:
                                  agent_role=trace.agent_role, session_id=trace.session_id,
                                  invocation_id=trace.invocation_id, parent_invocation_id=trace.parent_invocation_id)
                 record_metrics("precision_decision", selection, self.registry.metrics_path)
-                result = self.registry.generate(entry, prompt, options, trace, cancelled, emit)
+                result = self.registry.generate(entry, prompt, options, trace, cancelled, emit, on_status)
                 if result.metrics.get("residency") is not None:
                     self.registry.precision_policy.record(self.model_id, trace, selection["selected_variant"])
                 result.metrics["precision_selection"] = {**selection,
@@ -125,7 +125,7 @@ class RegistryModel:
                     if selection["variant_changed"] else 0}
                 record_metrics("precision_selection", result.metrics["precision_selection"], self.registry.metrics_path)
                 return result
-        return self.registry.generate(self.entry, prompt, options, trace, cancelled, emit)
+        return self.registry.generate(self.entry, prompt, options, trace, cancelled, emit, on_status)
 
 
 class ModelRegistry:
@@ -621,7 +621,7 @@ class ModelRegistry:
                 "policy": self.policy, "disk_loads_for_model": entry.disk_loads,
                 **{key: self.counters[key] - before[key] for key in self.counters}}
 
-    def generate(self, entry, prompt, options, trace, cancelled, emit):
+    def generate(self, entry, prompt, options, trace, cancelled, emit, on_status=None):
         # Hold a lease through generation and cleanup. Every API caller uses this
         # lock, so an entry's tensors cannot be evicted while a kernel uses them.
         memory = MemorySampler(self.monitor._device_used)
@@ -651,9 +651,14 @@ class ModelRegistry:
                     ready_started = perf_counter()
                     if self.kv_cache:
                         self.kv_cache.admit_request(entry, prompt, options)
+                    if on_status:
+                        on_status('loading_model' if entry.backend is None else 'preparing_model',
+                            f'{"Loading model weights" if entry.backend is None else "Preparing resident model"}: {entry.spec.id} ({entry.spec.precision})…')
                     switch = self._activate(entry, cancelled)
                     if switch is None:
                         return GenerationResult("", "cancelled", {"prompt_tokens": len(prompt), "generated_tokens": 0}, [])
+                    if on_status:
+                        on_status('generating', f'Model ready: {entry.spec.id}. Generating answer…')
                     evictions = self.counters["gpu_evictions"]
                     pipeline = entry.backend.offload_state.pipeline
                     state = entry.backend.offload_state

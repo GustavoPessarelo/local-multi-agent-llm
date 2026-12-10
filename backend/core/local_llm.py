@@ -155,7 +155,7 @@ def _structured_choice(choice, tools=None, tool_choice="auto"):
 
 
 def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should_cancel=None,
-                           on_metrics=None, **metadata):
+                           on_metrics=None, on_status=None, **metadata):
     """Yield one validated choice after all deltas; never expose partial calls."""
     payload = _chat_payload(model, messages, True, tools, tool_choice)
     payload["stream_options"] = {"include_usage": True}
@@ -181,6 +181,8 @@ def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should
             if line[6:] == "[DONE]":
                 break
             chunk = json.loads(line[6:])
+            if on_status and chunk.get("local_status"):
+                on_status(chunk["local_status"])
             if chunk.get("error"):
                 if chunk["error"].get("code") == "invalid_tool_output":
                     raise InferenceProtocolError(chunk["error"].get("message", "Invalid structured output."))

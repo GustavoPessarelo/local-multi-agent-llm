@@ -32,7 +32,9 @@ def processes(engine):
                 continue
             executable = str(Path.home() / 'venvs' / engine / 'bin') + '/'
             if executable in args and (f'/{engine if engine == "vllm" else "trtllm-serve"} ' in args
-                                      or f'inference.native {engine}' in args):
+                                      or f'inference.native {engine}' in args
+                                      or 'mpi4py.futures' in args or 'multiprocessing.spawn' in args
+                                      or 'multiprocessing.resource_tracker' in args):
                 result.append(int(entry.name))
         except (OSError, UnicodeError):
             pass
