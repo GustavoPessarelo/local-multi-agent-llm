@@ -1,0 +1,71 @@
+---
+config:
+  theme: base
+  look: classic
+  layout: dagre
+  htmlLabels: false
+  fontFamily: Arial
+  themeVariables:
+    fontFamily: Arial, Helvetica, sans-serif
+    fontSize: 20px
+    primaryColor: '#EAF3FA'
+    primaryTextColor: '#172B3A'
+    primaryBorderColor: '#0072B2'
+    lineColor: '#526574'
+    clusterBkg: '#F8FAFC'
+    clusterBorder: '#94A3B8'
+    edgeLabelBackground: '#FFFFFF'
+  flowchart:
+    curve: linear
+    nodeSpacing: 16
+    rankSpacing: 24
+    padding: 10
+    useMaxWidth: true
+    wrappingWidth: 420
+---
+flowchart TB
+    gateway["OpenAI-compatible gateway<br/>One backend selected at launch"]
+
+    subgraph custom["Custom PyTorch runtime"]
+        direction TB
+        registry["CPU model registry<br/>Persistent RAM weights<br/>BF16 · INT8 · INT4 · NF4<br/>Mixed precision"]
+        policy["Scheduling policies<br/>On-demand · LRU · LFU<br/>Cost-aware<br/>Graph-aware prefetch"]
+        admission["Memory admission & placement<br/>Weights · KV · workspace<br/>GPU eviction keeps RAM weights"]
+        transfer["CPU weight offloading<br/>Pinned host memory<br/>Async CUDA streams<br/>Packed transfers<br/>Double buffering"]
+        kv["Persistent prefix KV cache<br/>CPU / GPU residency<br/>Reuse · eviction · restoration"]
+        compute["Transformer execution<br/>Prefill → autoregressive decode"]
+
+        registry --> admission
+        policy -.-> admission
+        admission --> transfer
+        transfer --> compute
+        kv <--> compute
+    end
+
+    subgraph native["Alternative native backends"]
+        direction TB
+        engines["vLLM<br/>or TensorRT-LLM<br/>(PyTorch executor)"]
+        resources["Own model loading<br/>Scheduling · batching<br/>KV cache & memory"]
+        engines --> resources
+    end
+
+    gpu["Single NVIDIA GPU<br/>CUDA execution & allocation<br/>Weights · KV state · workspace"]
+
+    gateway --> custom
+    gateway --> native
+    custom --> gpu
+    native --> gpu
+
+    classDef entry fill:#172B3A,color:#FFFFFF,stroke:#172B3A,stroke-width:2px;
+    classDef weights fill:#EAF3FA,color:#172B3A,stroke:#0072B2,stroke-width:1.5px;
+    classDef memory fill:#E8F5F0,color:#123D32,stroke:#007A5E,stroke-width:1.5px;
+    classDef execution fill:#FFF4D9,color:#49320D,stroke:#9B6700,stroke-width:1.5px;
+    classDef alternative fill:#F3EBF5,color:#482650,stroke:#956297,stroke-width:1.5px;
+
+    class gateway,gpu entry;
+    class registry,policy weights;
+    class admission,kv memory;
+    class transfer,compute execution;
+    class engines,resources alternative;
+    style custom fill:#F8FAFC,stroke:#0072B2,stroke-width:2px
+    style native fill:#FCFAFD,stroke:#956297,stroke-width:2px

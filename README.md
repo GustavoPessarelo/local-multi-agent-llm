@@ -12,21 +12,10 @@ are available through the same local OpenAI-compatible gateway.
 
 ## How it works
 
-```mermaid
-flowchart TD
-    UI[Angular: chat, playbooks and execution tree] --> API[Django and persistent agent worker]
-    API --> DB[(SQLite: runs, memory and tool results)]
-    API --> Tools[Calculator and approved Python sandbox]
-    API --> Gateway[Local OpenAI-compatible gateway]
-    Gateway --> PyTorch[Custom PyTorch runtime]
-    Gateway --> Native[vLLM or TensorRT-LLM]
-    PyTorch --> Registry[Host RAM: prepared models and precision variants]
-    Registry --> Scheduler[Placement, eviction and graph-aware prefetch]
-    Scheduler --> Transfers[Pinned memory, packed async transfers and double buffering]
-    Transfers --> GPU[GPU: active weights, KV cache and workspace]
-    PyTorch --> KV[Persistent prefix KV cache]
-    KV --> GPU
-```
+![LLM inference architecture](docs/figures/inference_architecture.svg)
+
+[Mermaid source](docs/figures/inference_architecture.mmd) ·
+[High-resolution PNG](docs/figures/inference_architecture.png)
 
 One backend is selected at launch. The PyTorch registry retains CPU weights across
 model switches and chat runs, while GPU eviction reclaims inactive weights and KV
