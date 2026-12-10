@@ -5,8 +5,9 @@ from fastapi.testclient import TestClient
 
 from .backend import GenerationResult
 from .server import create_app
-from .structured import StructuredOutputError, parse, validate_arguments, validate_request
+from .structured import StructuredOutputError, complete_tool_output, parse, validate_arguments, validate_request
 from .test_server import Backend
+from .scheduling import validate_successors  # Initialize Torch on the test runner thread, not TestClient's event loop.
 
 
 TOOLS = [{"type": "function", "function": {"name": "multiply", "parameters": {
@@ -16,6 +17,33 @@ ENVELOPE = json.dumps({"type": "tool_calls", "tool_calls": [
 
 
 class StructuredTests(TestCase):
+    def test_native_valid_boundary_stops_before_fabricated_continuation(self):
+        call = '<tool_call>{"name":"multiply","arguments":{"a":3}}</tool_call>'
+        for index in range(len(call)):
+            self.assertFalse(complete_tool_output(call[:index], 'qwen_tool_call', TOOLS, 'auto'))
+        self.assertTrue(complete_tool_output(call, 'qwen_tool_call', TOOLS, 'auto'))
+        self.assertFalse(complete_tool_output(call.replace('3', '"bad"'), 'qwen_tool_call', TOOLS, 'auto'))
+        self.assertTrue(complete_tool_output(ENVELOPE, 'json_envelope', TOOLS, 'auto'))
+        self.assertEqual(len(parse(call * 2, 'length', 'qwen_tool_call', TOOLS, 'auto')[0]['tool_calls']), 2)
+        with self.assertRaises(StructuredOutputError):
+            parse(call + '<tool_call>user', 'length', 'qwen_tool_call', TOOLS, 'auto')
+
+    def test_failed_output_diagnostics_survive_both_response_modes(self):
+        class BrokenBackend(Backend):
+            context_limit = 4096
+            def encode(self, messages):
+                return [1] * 8
+            def generate(self, prompt, options, trace, cancelled, emit):
+                return GenerationResult('{"type":"tool_calls",', 'length', {'prompt_tokens': 8, 'generated_tokens': 12}, [])
+        with TestClient(create_app(BrokenBackend())) as client:
+            body = {'model': 'fixture', 'messages': [{'role': 'user', 'content': 'calculate'}], 'tools': TOOLS, 'max_tokens': 12}
+            for stream in (False, True):
+                response = client.post('/v1/chat/completions', json={**body, 'stream': stream}, headers={'x-local-inference-metrics': '1'})
+                payload = next(json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: {') and '"error"' in line) if stream else response.json()
+                diagnostic = payload['error']['diagnostics']
+                self.assertEqual(diagnostic['raw_output'], '{"type":"tool_calls",')
+                self.assertEqual((diagnostic['prompt_tokens'], diagnostic['context_limit'], diagnostic['effective_max_tokens'], diagnostic['generated_tokens']), (8, 4096, 12, 12))
+
     def test_complete_fallback_calls_discard_tail_but_never_repair_invalid_calls(self):
         for tail in ['', '>{"type":"final","content":"premature"}', ' incomplete answer']:
             for finish in ("stop", "length"):

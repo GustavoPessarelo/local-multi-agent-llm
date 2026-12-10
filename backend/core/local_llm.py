@@ -185,7 +185,9 @@ def stream_structured_chat(model, messages, *, tools, tool_choice="auto", should
                 on_status(chunk["local_status"])
             if chunk.get("error"):
                 if chunk["error"].get("code") == "invalid_tool_output":
-                    raise InferenceProtocolError(chunk["error"].get("message", "Invalid structured output."))
+                    error = InferenceProtocolError(chunk["error"].get("message", "Invalid structured output."))
+                    error.diagnostics = chunk["error"].get("diagnostics")
+                    raise error
                 raise RuntimeError(chunk["error"].get("message", "Local inference failed."))
             if on_metrics and chunk.get("local_metrics"):
                 on_metrics(chunk["local_metrics"])

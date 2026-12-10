@@ -115,7 +115,8 @@ class ChatStream(StreamingResponse):
                         payload["local_metrics"] = result.metrics
                     await self.sender.send(sse(payload))
             except structured.StructuredOutputError as exc:
-                await self.sender.send(sse({"error": {"message": str(exc), "code": "invalid_tool_output"}}))
+                await self.sender.send(sse({"error": {"message": str(exc), "code": "invalid_tool_output",
+                    **({"diagnostics": exc.diagnostics} if self.include_metrics and hasattr(exc, "diagnostics") else {})}}))
             except CapacityError as exc:
                 await self.sender.send(sse({"error": {"message": str(exc), "code": "capacity_exceeded"}}))
             except Exception:
@@ -261,7 +262,8 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
                              request.headers.get("x-local-agent-protocol") == "delegate-v1" and not is_structured,
                              request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"),
                              request.headers.get("x-local-invocation-id"), request.headers.get("x-local-parent-invocation-id"))
-        options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
+        options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops,
+            (lambda text: structured.complete_tool_output(text, mode, body.tools or [], body.tool_choice)) if is_structured else None)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
         include_metrics = request.headers.get("x-local-inference-metrics") == "1"
@@ -274,8 +276,24 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
                 result = await anyio.to_thread.run_sync(lambda: target.generate(prompt, options, trace, cancelled,
                                                        None if is_structured else emit, **status_options))
                 if is_structured and not cancelled.is_set():
-                    result.assistant_message, result.finish_reason = structured.parse(
-                        result.text, result.finish_reason, mode, body.tools or [], body.tool_choice)
+                    try:
+                        result.assistant_message, result.finish_reason = structured.parse(
+                            result.text, result.finish_reason, mode, body.tools or [], body.tool_choice)
+                    except structured.StructuredOutputError as exc:
+                        exc.diagnostics = {"request_id": completion_id, "raw_output": result.text,
+                            "raw_output_with_special_tokens": structured.tokenizer_for(target).decode(result.token_ids, skip_special_tokens=False)
+                                if structured.tokenizer_for(target) else result.text,
+                            "prompt_tokens": len(prompt), "context_limit": target.context_limit,
+                            "requested_max_tokens": body.max_completion_tokens or body.max_tokens,
+                            "effective_max_tokens": max_tokens, "generated_tokens": result.metrics["generated_tokens"],
+                            "finish_reason": result.finish_reason, "tool_format": mode,
+                            "eos_token_ids": result.metrics.get("eos_token_ids"),
+                            "run_id": trace.run_id, "invocation_id": trace.invocation_id}
+                        path = Path('.logs/structured-failures.jsonl')
+                        path.parent.mkdir(exist_ok=True)
+                        with path.open('a', encoding='utf-8') as output:
+                            output.write(json.dumps(exc.diagnostics, ensure_ascii=False) + '\n')
+                        raise
                 return result
 
         if body.stream:
@@ -296,7 +314,8 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
             try:
                 result = await run_chat()
             except structured.StructuredOutputError as exc:
-                return error(str(exc), "invalid_tool_output", 502)
+                return JSONResponse({"error": {"message": str(exc), "code": "invalid_tool_output",
+                    **({"diagnostics": exc.diagnostics} if include_metrics and hasattr(exc, "diagnostics") else {})}}, status_code=502)
             except CapacityError as exc:
                 return error(str(exc), "capacity_exceeded", 503)
             except Exception:

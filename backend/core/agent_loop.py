@@ -313,13 +313,17 @@ def run_agent(agent, task, session, parent=None, invocation_id=None):
                     responses = list(stream)
             except local_llm.InferenceProtocolError as exc:
                 session.check_cancel()
-                session.emit("inference_protocol_error", frame, error=str(exc))
+                session.emit("inference_protocol_error", frame, error=str(exc), diagnostics=getattr(exc, "diagnostics", None))
                 if frame.get("protocol_corrections", 0) >= 1:
                     raise
                 frame["protocol_corrections"] = 1
+                expected_format = ('Use native Qwen syntax: <tool_call>{"name":"call_agent","arguments":'
+                    '{"agent_id":"authorized_id","task":"task"}}</tool_call>. Close each call and stop; final answers use ordinary text.'
+                    if frame.get("context_counts", {}).get("tool_format") == "qwen_tool_call" else
+                    'Return a valid final JSON envelope or a tool_calls JSON envelope using only the supplied function definitions.')
                 frame["messages"].append({"role": "user", "content":
                     "Your last generation was rejected and no tools were executed: " + str(exc) +
-                    ". Return a valid final JSON envelope or a tool_calls JSON envelope using only the supplied function definitions. "
+                    ". " + expected_format + " "
                     "Delegation uses call_agent with agent_id and task arguments. Do not invent a function name."})
                 session.save()
                 continue

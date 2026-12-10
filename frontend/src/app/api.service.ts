@@ -20,6 +20,7 @@ export type RunEvent = {
   invocationId?: string | number; parentInvocationId?: string | null; childInvocationId?: string;
   agentId?: string; agentName?: string; nodeId?: string; depth?: number; status?: string;
   content?: string; message?: string | {role: string; content: string | null; tool_calls?: ToolCall[]};
+  diagnostics?: {raw_output: string; raw_output_with_special_tokens?: string; eos_token_ids?: number[]; prompt_tokens: number; context_limit: number; requested_max_tokens: number; effective_max_tokens: number; generated_tokens: number; finish_reason: string; tool_format: string};
   task?: string; objective?: string; instruction?: string; error?: string; result?: unknown;
   tool?: string | null; toolCallId?: string; toolInvocationId?: number; arguments?: Record<string, unknown>;
   model?: string; backend?: string; precision?: string; durationMs?: number;

@@ -281,11 +281,13 @@ class PyTorchBackend:
                         break
                     if streamer is not None:
                         streamer.put(token)
+                    structured_done = bool(options.stop_on_output and options.stop_on_output(
+                        self.tokenizer.decode(token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)))
                     if on_token is not None:
                         on_token(token_ids, elapsed_ms(step_started, last),
                                  len(token_ids) == options.max_tokens or cancelled.is_set()
-                                 or (streamer is not None and streamer.stopped))
-                    if streamer is not None and streamer.stopped:
+                                 or structured_done or (streamer is not None and streamer.stopped))
+                    if structured_done or (streamer is not None and streamer.stopped):
                         reason = "stop"
                         break
                 if streamer is not None:
@@ -324,6 +326,7 @@ class PyTorchBackend:
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,
                 "temperature": options.temperature, "top_p": options.top_p, "seed": options.seed,
                 "prompt_tokens": len(prompt), "generated_tokens": len(token_ids),
+                "eos_token_ids": sorted(self.eos_ids),
                 "queue_and_prepare_ms": elapsed_ms(trace.received_at, started),
                 "prefill_ms": prefill_ms, "decode_ms": decode_ms,
                 "ttft_ms": elapsed_ms(trace.received_at, first) if first is not None else None,

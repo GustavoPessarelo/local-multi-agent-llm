@@ -147,7 +147,8 @@ def encode(target, messages, tools, choice):
             elif message.get("tool_calls"):
                 message["content"] = json.dumps({"type": "tool_calls", "content": message.get("content"),
                                                   "tool_calls": message["tool_calls"]})
-    instruction += ('Do not call any function. Return only {"type":"final","content":"your substantive answer using the actual tool results"}.' if choice == "none" else
+    instruction += (('Do not call any function. Give your substantive final answer as ordinary assistant text using the actual tool results.'
+                     if mode == 'qwen_tool_call' else 'Do not call any function. Return only {"type":"final","content":"your substantive answer using the actual tool results"}.') if choice == "none" else
                     "You must call " + choice["function"]["name"] + "." if isinstance(choice, dict) else
                     "You must call at least one available function." if choice == "required" else "")
     if instruction:
@@ -162,7 +163,7 @@ def encode(target, messages, tools, choice):
 def parse(text, finish, mode, tools, choice):
     """Accept a complete fallback call envelope; discard any premature answer."""
     try:
-        if finish != "stop" and not (mode == "json_envelope" and finish == "length"):
+        if finish not in {"stop", "length"}:
             raise ValueError(f"Structured generation ended with {finish}; no calls are executable.")
         content, calls = None, []
         if mode == "qwen_tool_call":
@@ -171,9 +172,11 @@ def parse(text, finish, mode, tools, choice):
                 remainder = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S).strip()
                 if not parts or "<tool_call" in remainder or "</tool_call" in remainder:
                     raise ValueError("Incomplete native tool call.")
-                calls = [json.loads(part) for part in parts]
+                calls = [DECODER.decode(part) for part in parts]
                 content = remainder or None
             else:
+                if finish != "stop":
+                    raise ValueError(f"Structured generation ended with {finish}; no calls are executable.")
                 content = text.strip()
         else:
             # Some instruct models wrap a JSON response in a single code fence.
@@ -224,3 +227,15 @@ def parse(text, finish, mode, tools, choice):
         return message, "tool_calls" if normalized else "stop"
     except (ValueError, TypeError, AttributeError, KeyError) as exc:
         raise StructuredOutputError(str(exc)) from exc
+
+
+def complete_tool_output(text, mode, tools, choice):
+    """Stop only at a complete, schema-valid tool boundary; retain its delimiter."""
+    if mode == 'qwen_tool_call' and not text.rstrip().endswith('</tool_call>'):
+        return False
+    if mode == 'json_envelope' and not text.rstrip().endswith(('}', '```')):
+        return False
+    try:
+        return parse(text, 'stop', mode, tools, choice)[1] == 'tool_calls'
+    except StructuredOutputError:
+        return False

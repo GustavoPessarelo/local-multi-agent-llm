@@ -26,6 +26,12 @@
               <p *ngSwitchCase="'backend_status'">{{ event.message }}</p>
             </ng-container>
             <pre class="error-text" *ngIf="event.error">{{ event.error }}</pre>
+            <details *ngIf="event.diagnostics as diagnostic"><summary>Saída bruta e limites efetivos</summary>
+              <p>Prompt: {{ diagnostic.prompt_tokens }} · Contexto: {{ diagnostic.context_limit }} · Limite solicitado: {{ diagnostic.requested_max_tokens }} · Efetivo: {{ diagnostic.effective_max_tokens }} · Gerados: {{ diagnostic.generated_tokens }} · Fim: {{ diagnostic.finish_reason }} · Formato: {{ diagnostic.tool_format }}</p>
+              <pre>{{ diagnostic.raw_output }}</pre>
+              <small>EOS: {{ diagnostic.eos_token_ids?.join(', ') }}</small>
+              <pre *ngIf="diagnostic.raw_output_with_special_tokens && diagnostic.raw_output_with_special_tokens !== diagnostic.raw_output">{{ diagnostic.raw_output_with_special_tokens }}</pre>
+            </details>
           </div>
         </ng-template>
       </ng-container>
