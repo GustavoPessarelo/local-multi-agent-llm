@@ -189,6 +189,38 @@ class RecursiveAgentsTests(TestCase):
             session.build_messages(frame)
             self.assertEqual(retrieve.call_args.args[2], ['episodic'])
 
+    def test_run38_completed_reviewer_loop_reuses_result_until_new_evidence(self):
+        from .agent_loop import AgentResult
+        problem = '3 requests, 600 or 750 tokens each; A=90 tokens/s, B=72 tokens/s, C=54 tokens/s.'
+        session = AgentSession(self.run, self.graph, 'default', problem)
+        root = session.create_frame('root', problem, None)
+        performance = session.create_frame('b', 'Calculate completion times', root)
+        answer = 'I need the actual performance findings before I can calculate.'
+        def reviewer(agent, task, session, parent, child_id):
+            child = session.state['frames'][child_id]
+            messages = session.build_messages(child)
+            self.assertIn(problem, json.dumps(messages))
+            self.assertIn('Your agent ID is c', messages[0]['content'])
+            self.assertIn('Calculate completion times', messages[-1]['content'])
+            session.state['findings'].append({'agent_id': 'c', 'invocation_id': child_id,
+                'status': 'completed', 'answer': answer})
+            return AgentResult(answer, 'completed', child_id)
+        with patch('core.agent_loop.run_agent', side_effect=reviewer) as invoke:
+            for index in range(7):
+                task = 'Calculate completion times' if index == 0 else '  calculate   COMPLETION times '
+                result = session.call_agent(performance, {'agent_id': 'c', 'task': task}, f'review-{index}')
+                performance['results'].append({'tool_call_id': f'review-{index}', 'result': result})
+                session.state['findings'].append({'agent_id': 'c', 'invocation_id': f'duplicate-{index}',
+                    'timestamp': str(index), 'status': 'completed', 'answer': answer})
+                self.assertEqual(result['answer'], answer)
+                self.assertEqual(invoke.call_count, 1)
+            self.assertIn('Change strategy', performance['progress_instruction'])
+            self.assertEqual(session.registry(performance).definitions(), [])
+            session.state['findings'].append({'status': 'completed', 'answer': 'New measurement: throughput is 80 tokens/s.'})
+            self.assertTrue(session.registry(performance).definitions())
+            session.call_agent(performance, {'agent_id': 'c', 'task': 'Calculate completion times'}, 'with-new-data')
+            self.assertEqual(invoke.call_count, 2)
+
     def test_invalid_ordinary_arguments_never_create_or_execute_tool_invocation(self):
         self.graph["nodes"][0]["tools"] = ["read_resource"]
         self.version.graph = self.graph

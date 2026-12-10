@@ -42,6 +42,31 @@ def model_result(value):
     return value
 
 
+def substantive(value):
+    """Canonical evidence, without transport identity or duplicate records."""
+    if isinstance(value, str):
+        if value.lstrip().startswith(('{', '[')):
+            try:
+                return substantive(json.loads(value))
+            except ValueError:
+                pass
+        return ' '.join(value.split())
+    if isinstance(value, list):
+        items = {json.dumps(substantive(item), sort_keys=True) for item in value}
+        return [json.loads(item) for item in sorted(items)]
+    if isinstance(value, dict):
+        if value.get('answer'):
+            return {'answer': substantive(value['answer'])}
+        if 'result' in value and set(value) <= {'result', 'status', 'tool_invocation_id'}:
+            return substantive(value['result'])
+        ignored = {'id', 'invocationid', 'parentinvocationid', 'toolcallid', 'toolinvocationid', 'agentid',
+                   'requestid', 'sessionid', 'status', 'timestamp', 'timestamps', 'createdat', 'updatedat',
+                   'receivedat', 'at', 'durationms', 'reusedresult', 'reusedfailure', 'guidance'}
+        return {key: substantive(item) for key, item in value.items()
+                if key.replace('_', '').casefold() not in ignored and item not in (None, '', [], {})}
+    return value
+
+
 @dataclass
 class AgentResult:
     answer: str
@@ -183,7 +208,10 @@ class AgentSession:
 
     def registry(self, frame):
         registry = ToolRegistry()
-        targets = self.targets(frame["agent_id"])
+        evidence = self.delegation_evidence(frame)
+        blocked = {entry['target'] for entry in frame.get('delegation_results', {}).values()
+                   if entry.get('blocked') and entry['evidence'] == evidence}
+        targets = [target for target in self.targets(frame['agent_id']) if target not in blocked]
         if targets:
             details = [{"id": t, "name": self.nodes[t].get("name", t), "description": self.nodes[t].get("description", "")}
                        for t in targets]
@@ -199,6 +227,13 @@ class AgentSession:
                 lambda args, call_id, definition=definition: self.ordinary_tool(frame, definition, args, call_id))
         return registry
 
+    def delegation_evidence(self, parent):
+        findings = [f for f in self.state['findings'] if f.get('status') == 'completed']
+        results = [r['result'] for r in parent['results'] if r['result'].get('status') in ('completed', 'approved')]
+        data = {'original_input': self.objective, 'assigned_task': parent['task'],
+                'evidence': substantive(findings + results)}
+        return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
     def call_agent(self, parent, arguments, call_id):
         target = arguments["agent_id"]
         if target not in self.targets(parent["agent_id"]):
@@ -207,14 +242,20 @@ class AgentSession:
             return {"status": "budget_exhausted", "answer": "", "error": "Recursion depth limit reached; specialist not invoked."}
         child_id = parent["children"].get(call_id)
         key = target + ':' + ' '.join(arguments['task'].casefold().split())
-        evidence = sha256(json.dumps([f for f in self.state['findings'] if f.get('status') == 'completed'] +
-            [r['result'] for r in parent['results'] if r['result'].get('status') in ('completed', 'approved')], sort_keys=True).encode()).hexdigest()
-        previous = parent.setdefault('failed_delegations', {}).get(key)
+        evidence = self.delegation_evidence(parent)
+        cache = parent.setdefault('delegation_results', {})
+        previous = cache.get(key)
         if not child_id and previous and previous['evidence'] == evidence:
-            self.emit('delegation_blocked', parent, toAgentId=target, task=arguments['task'], error=previous['result'].get('error', 'Specialist failed.'))
-            parent['blocked_delegations'] = parent.get('blocked_delegations', 0) + 1
-            return {**previous['result'], 'reused_failure': True,
-                    'guidance': 'Not re-executed without new evidence. Try a different task or specialist, or synthesize with this failure disclosed.'}
+            previous['reuses'] = previous.get('reuses', 0) + 1
+            previous['blocked'] = previous['reuses'] >= 2
+            self.emit('delegation_blocked', parent, toAgentId=target, task=arguments['task'],
+                      message='Reused previous delegation result; substantive inputs unchanged.', result=previous['result'])
+            if previous['blocked']:
+                parent['progress_instruction'] = 'Repeated delegation produced no new information. Change strategy using other available tools or answer directly. This unchanged target is unavailable until new evidence arrives.'
+            self.save()
+            return {**previous['result'], 'reused_result': True,
+                    **({'reused_failure': True} if previous['result']['status'] != 'completed' else {}),
+                    'guidance': 'Previous actual result reused without execution. Supply new evidence, choose another strategy, or answer directly.'}
         if not child_id:
             child = self.create_frame(target, arguments["task"], parent)
             child_id = parent["children"][call_id] = child["id"]
@@ -224,8 +265,10 @@ class AgentSession:
         try:
             result = run_agent(target, arguments["task"], self, parent, child_id)
             self.emit("agent_resumed", parent, childInvocationId=child_id, childStatus=result.status)
-            if result.status != 'completed':
-                parent['failed_delegations'][key] = {'evidence': evidence, 'result': asdict(result)}
+            # Include the answer now available to the caller in the baseline.
+            # Its first appearance must not itself authorize another execution.
+            cache[key] = {'target': target, 'evidence': self.delegation_evidence(parent), 'result': asdict(result), 'reuses': 0}
+            self.save()
             return asdict(result)
         finally:
             self.current(parent)
@@ -386,7 +429,14 @@ def run_agent(agent, task, session, parent=None, invocation_id=None):
                 break
             if frame['results'] and not frame.get('direct_answer') and (frame['iterations'] == session.limits['iterations'] - 1 or session.state['llm_calls'] == session.limits['llm_calls'] - 1):
                 session.direct_answer(frame, 'Only one inference step remains. Answer from actual results and explicitly report unfinished work or failures.')
+            registry = session.registry(frame)
             definitions = [] if frame.get('direct_answer') else registry.definitions()
+            if frame.get('progress_instruction'):
+                instruction = frame.pop('progress_instruction')
+                if definitions:
+                    frame['messages'].append({'role': 'user', 'content': instruction})
+                else:
+                    session.direct_answer(frame, instruction)
             if frame.get('direct_instruction'):
                 frame['messages'].append({'role': 'user', 'content': frame.pop('direct_instruction')})
             choice = "auto" if definitions else "none"
