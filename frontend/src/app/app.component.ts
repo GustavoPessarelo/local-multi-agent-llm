@@ -582,7 +582,6 @@ export class AppComponent implements OnInit, OnDestroy {
   async upload(event: Event) {
     const file = (event.target as HTMLInputElement).files?.[0];
     if (!file || !this.project) return;
-    const projectId = this.project.id;
     try { const result = await this.api.upload(this.project.id, file); this.resources = [result.resource, ...this.resources]; this.notice = `${file.name} adicionado.`; }
     catch (error) { this.fail(error); } finally { this.render(); }
   }
@@ -645,6 +644,7 @@ export class AppComponent implements OnInit, OnDestroy {
   async importGraph(event: Event) {
     const file = (event.target as HTMLInputElement).files?.[0];
     if (!file || !this.project) return;
+    const projectId = this.project.id;
     try {
       const graph = JSON.parse(await file.text()) as FlowGraph;
       if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !graph.rootId) throw new Error('JSON de playbook inválido.');
