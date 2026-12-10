@@ -27,7 +27,7 @@ class RecursiveAgentsTests(TestCase):
         self.conversation = self.project.conversations.create()
         self.message = Message.objects.create(conversation=self.conversation, role="user", content="Original objective")
         graph = {"rootId": "root", "nodes": [{"id": "root", "name": "Root", "model": "root-model"},
-            {"id": "b", "name": "B", "model": "b-model"}, {"id": "c", "name": "C"}],
+            {"id": "b", "name": "B", "model": "b-model"}, {"id": "c", "name": "C", "model": "default"}],
             "edges": [{"source": "root", "target": "b"}, {"source": "root", "target": "c"}, {"source": "b", "target": "c"}]}
         self.graph = validate_graph(graph)
         flow = Flow.objects.create(project=self.project, name="Recursive", active_version=1)
@@ -40,6 +40,9 @@ class RecursiveAgentsTests(TestCase):
         self.count = patch("core.local_llm.count_chat_tokens", return_value={"prompt_tokens": 100, "context_limit": 4096})
         self.count.start()
         self.addCleanup(self.count.stop)
+        self.ensure = patch('core.local_llm.ensure_model_backend')
+        self.ensure.start()
+        self.addCleanup(self.ensure.stop)
 
     def infer(self, outputs, runner=None):
         outputs = iter(outputs)
@@ -86,7 +89,8 @@ class RecursiveAgentsTests(TestCase):
         self.assertEqual(len(self.run.agent_state["frames"]), 1)
         root = self.run.agent_state["frames"][self.run.agent_state["root"]]
         self.assertEqual(root["results"][0]["result"]["status"], "failed")
-        self.assertEqual(self.run.output, "Root recovered")
+        self.assertTrue(self.run.output.startswith("Root recovered"))
+        self.assertIn('Reported execution failures', self.run.output)
 
     @override_settings(AGENT_MAX_LLM_CALLS=2)
     def test_shared_budget_returns_actual_partial_results_without_extra_inference(self):
@@ -123,9 +127,58 @@ class RecursiveAgentsTests(TestCase):
         with patch("core.local_llm.stream_structured_chat", side_effect=broken) as infer:
             execute_chat_run(self.run.id)
         self.run.refresh_from_db()
-        self.assertEqual(infer.call_count, 2)
-        self.assertEqual(self.run.agent_state["llm_calls"], 2)
+        self.assertEqual(infer.call_count, 3)
+        self.assertEqual(self.run.agent_state["llm_calls"], 3)
         self.assertEqual(self.run.status, "failed")
+
+    def test_child_identity_and_invalid_calls_recover_with_tools_disabled(self):
+        from .local_llm import InferenceProtocolError
+        requests = []
+        outputs = iter([call('b'), InferenceProtocolError('bad agent\n' + 'schema ' * 1000),
+                        InferenceProtocolError('bad again'), final('Direct B answer'), final('Root synthesis')])
+        def stream(model, messages, **kwargs):
+            requests.append((deepcopy(messages), kwargs))
+            value = next(outputs)
+            if isinstance(value, Exception):
+                raise value
+            yield value
+        with patch('core.local_llm.stream_structured_chat', side_effect=stream):
+            execute_chat_run(self.run.id)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, 'completed')
+        child = requests[1][0]
+        self.assertIn('Your agent ID is b', child[0]['content'])
+        self.assertIn('Authorized specialist IDs: ["c"]', child[0]['content'])
+        self.assertIn('Your delegated task', child[-1]['content'])
+        self.assertEqual(requests[3][1]['tools'], [])
+        self.assertEqual(requests[3][1]['tool_choice'], 'none')
+        self.assertNotIn('schema schema', json.dumps(requests[2][0]))
+        self.assertTrue(any('schema schema' in e.get('error', '') for e in self.run.events))
+
+    def test_identical_failed_delegation_needs_new_evidence_but_successful_repeats_remain_allowed(self):
+        from .agent_loop import AgentResult
+        session = AgentSession(self.run, self.graph, 'default', 'Original objective')
+        parent = session.create_frame('root', 'Original objective', None)
+        def fail(agent, task, session, parent, child_id):
+            return AgentResult('', 'failed', child_id, 'Specialist failed')
+        with patch('core.agent_loop.run_agent', side_effect=fail) as invoke:
+            session.call_agent(parent, {'agent_id': 'b', 'task': 'Check input'}, 'a')
+            reused = session.call_agent(parent, {'agent_id': 'b', 'task': '  check   INPUT '}, 'b')
+            self.assertTrue(reused['reused_failure'])
+            self.assertEqual(invoke.call_count, 1)
+            session.state['findings'].append({'status': 'completed', 'answer': 'New actual measurement'})
+            session.call_agent(parent, {'agent_id': 'b', 'task': 'Check input'}, 'c')
+            self.assertEqual(invoke.call_count, 2)
+
+    def test_old_episodic_turns_require_explicit_opt_in(self):
+        session = AgentSession(self.run, self.graph, 'default', 'Current objective')
+        frame = session.create_frame('b', 'Calculate current input', None)
+        with patch('core.agent_loop.memory_context', return_value='') as retrieve:
+            session.build_messages(frame)
+            self.assertEqual(retrieve.call_args.args[2], ['long_term', 'project'])
+            session.nodes['b']['memory'] = ['episodic']
+            session.build_messages(frame)
+            self.assertEqual(retrieve.call_args.args[2], ['episodic'])
 
     def test_invalid_ordinary_arguments_never_create_or_execute_tool_invocation(self):
         self.graph["nodes"][0]["tools"] = ["read_resource"]

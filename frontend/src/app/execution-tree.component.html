@@ -24,6 +24,8 @@
               <p *ngSwitchCase="'agent_cancelled'">Execução cancelada.</p>
               <p *ngSwitchCase="'context_compacted'">Contexto reduzido para o limite do modelo; conteúdo completo persistido.</p>
               <p *ngSwitchCase="'backend_status'">{{ event.message }}</p>
+              <p *ngSwitchCase="'tool_recovery'">Recuperação: {{ event.message }}</p>
+              <p *ngSwitchCase="'delegation_blocked'">Delegação idêntica não repetida sem novas informações.</p>
             </ng-container>
             <pre class="error-text" *ngIf="event.error">{{ event.error }}</pre>
             <details *ngIf="event.diagnostics as diagnostic"><summary>Saída bruta e limites efetivos</summary>
