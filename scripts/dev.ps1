@@ -65,7 +65,9 @@ try {
     $usersCsv = Join-Path $projectRoot 'data\auth\users.csv'
     if (-not (Test-Path -LiteralPath $usersCsv)) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $usersCsv) -Force | Out-Null
-        Set-Content -LiteralPath $usersCsv -Encoding utf8 -Value @('usuario,senha', 'admin,localagent2026')
+        $initialPassword = [guid]::NewGuid().ToString('N')
+        Set-Content -LiteralPath $usersCsv -Encoding utf8 -Value @('usuario,senha', "admin,$initialPassword")
+        Write-Host "Created a local admin account. Read its generated password in $usersCsv"
     }
 
     # The managed gateway can be ready without a loaded GPU model.
