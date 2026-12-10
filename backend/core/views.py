@@ -370,10 +370,12 @@ def tool_invocations(request, project_id: int):
         payload = data(request)
         tool = ToolDefinition.objects.get(name=payload["tool"], enabled=True)
         conversation = Conversation.objects.filter(id=payload.get("conversationId"), project=project).first()
-        invocation = ToolInvocation.objects.create(project=project, conversation=conversation, tool=tool, arguments=payload.get("arguments", {}), status="pending")
+        invocation = ToolInvocation.objects.create(project=project, conversation=conversation, tool=tool, arguments=payload.get("arguments", {}), status="pending" if tool.requires_approval else 'approved')
+        if not tool.requires_approval:
+            execute(invocation)
         AuditEvent.objects.create(project=project, event_type="tool_requested", payload={"invocation_id": invocation.id, "tool": tool.name})
-        return JsonResponse({"invocation": {"id": invocation.id, "status": invocation.status, "tool": serialize_tool(tool), "arguments": invocation.arguments}}, status=201)
-    except (KeyError, ToolDefinition.DoesNotExist, ValidationError, ValueError) as error:
+        return JsonResponse({"invocation": {"id": invocation.id, "status": invocation.status, "tool": serialize_tool(tool), "arguments": invocation.arguments, 'result': invocation.result}}, status=201)
+    except (KeyError, ToolDefinition.DoesNotExist, ValidationError, ValueError, TypeError, ArithmeticError, SyntaxError, RuntimeError) as error:
         return JsonResponse({"error": str(error)}, status=400)
 
 
@@ -414,14 +416,14 @@ def approve_tool(request, invocation_id: int):
         return JsonResponse({"invocation": {"id": invocation.id, "status": invocation.status, "result": result}, "assistant": serialize_message(assistant) if assistant else None, "flowRunId": invocation.flow_run_id, "chatRunId": invocation.chat_run_id})
     except ToolCancelledError as error:
         invocation.status = "cancelled"
-        invocation.result = {"error": str(error)}
+        invocation.result = {**invocation.result, "error": str(error)}
         invocation.completed_at = timezone.now()
         invocation.save(update_fields=["status", "result", "completed_at"])
         AuditEvent.objects.create(project=invocation.project, event_type="tool_cancelled", payload={"invocation_id": invocation.id})
         return JsonResponse({"error": str(error), "cancelled": True}, status=409)
     except Exception as error:
         invocation.status = "failed"
-        invocation.result = {"error": str(error)}
+        invocation.result = {**invocation.result, "error": str(error)}
         invocation.completed_at = timezone.now()
         invocation.save(update_fields=["status", "result", "completed_at"])
         AuditEvent.objects.create(project=invocation.project, event_type="tool_failed", payload={"invocation_id": invocation.id, "error": str(error)})

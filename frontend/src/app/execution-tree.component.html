@@ -14,7 +14,7 @@
               <details><summary>Chamada · {{ call.function.name }}</summary><pre>{{ call.function.arguments }}</pre><small>{{ call.id }}</small></details>
             </ng-container>
             <ng-container [ngSwitch]="event.type">
-              <details *ngSwitchCase="'tool_result'"><summary>Resultado real · {{ event.tool }}</summary><pre>{{ text(event.result) }}</pre></details>
+              <details *ngSwitchCase="'tool_result'"><summary>Resultado real · {{ event.tool }} · {{ toolDuration(event.result) }}</summary><pre>{{ text(event.result) }}</pre></details>
               <p *ngSwitchCase="'agent_resumed'">↩ Retorno ao chamador · {{ event.childStatus }}</p>
               <p *ngSwitchCase="'tool_approval_required'">Aguardando aprovação · {{ event.tool }}</p>
               <ng-container *ngSwitchCase="'agent_completed'">

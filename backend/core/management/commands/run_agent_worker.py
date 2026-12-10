@@ -28,6 +28,8 @@ class Command(BaseCommand):
                 try:
                     close_old_connections()
                     if not recovered:
+                        from core.tools import ensure_builtin_tools
+                        ensure_builtin_tools()
                         # The lease proves no previous worker still owns these.
                         ChatRun.objects.filter(status__in=["running", "cancelling"]).update(status="queued")
                         recovered = True

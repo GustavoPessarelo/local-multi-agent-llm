@@ -219,7 +219,8 @@ class AgentSession:
                 {"type": "object", "properties": {"agent_id": {"type": "string", "enum": targets},
                  "task": {"type": "string", "minLength": 1}}, "required": ["agent_id", "task"], "additionalProperties": False},
                 lambda args, call_id: self.call_agent(frame, args, call_id))
-        enabled = self.nodes[frame["agent_id"]].get("tools", getattr(self.run, "enabled_tools", []))
+        enabled = self.nodes[frame["agent_id"]].get("tools", [name for name in getattr(self.run, 'enabled_tools', [])
+            if name in ('read_resource', 'pandas_profile_csv', 'duckdb_query_csv')])
         for definition in ToolDefinition.objects.filter(name__in=enabled, enabled=True):
             if definition.name == "call_agent":
                 continue
@@ -293,13 +294,14 @@ class AgentSession:
             try:
                 execute(invocation, should_cancel=lambda: type(self.run).objects.filter(pk=self.run.pk, cancel_requested=True).exists())
             except ToolCancelledError as exc:
-                invocation.status, invocation.result, invocation.completed_at = "cancelled", {"error": str(exc)}, timezone.now()
+                invocation.status, invocation.result, invocation.completed_at = "cancelled", {**invocation.result, "error": str(exc)}, timezone.now()
                 invocation.save(update_fields=["status", "result", "completed_at"])
                 raise AgentCancelled(str(exc)) from exc
             except Exception as exc:
-                invocation.status, invocation.result, invocation.completed_at = "failed", {"error": str(exc)}, timezone.now()
+                invocation.status, invocation.result, invocation.completed_at = "failed", {**invocation.result, "error": str(exc)}, timezone.now()
                 invocation.save(update_fields=["status", "result", "completed_at"])
-        return {"status": invocation.status, "result": invocation.result, "tool_invocation_id": invocation.id}
+        return {"status": invocation.status, "result": invocation.result, "tool_invocation_id": invocation.id,
+                'duration_ms': invocation.result.get('duration_ms')}
 
     def hints(self, frame):
         targets = self.targets(frame["agent_id"])

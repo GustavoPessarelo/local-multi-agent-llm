@@ -1484,3 +1484,30 @@ cd frontend
 npm run test:ui
 npm run build
 ```
+
+### Calculator and isolated Python tools
+
+Assign `calculator` and `python_execute` individually in the playbook's agent
+configuration, then save the version. Assignments survive export/import. Only
+assigned tools enter that agent's JSON Schemas; delegation still follows edges.
+The calculator runs without approval and interprets a bounded arithmetic AST:
+`15% of 240`, `2^8`, `sqrt(81)`, `log10(100)` and `round(pi, 2)` are examples.
+
+Python requires approval by default. Set `result` for a returned value; stdout,
+stderr, errors and duration are persisted and shown in the execution tree.
+It uses Linux (Windows: WSL `Ubuntu-24.04`), system Python, Bubblewrap 0.9+ and
+`libseccomp2` on x86_64. Install these in that environment, for example
+`sudo apt install bubblewrap libseccomp2 python3`. A locally extracted Bubblewrap
+package at `data/tool-sandbox/runtime/usr/bin/bwrap` is also recognized.
+Missing isolation dependencies or unavailable user namespaces refuse execution;
+there is no host-interpreter fallback.
+
+Each call gets isolated user/PID/mount/network namespaces, dropped capabilities,
+a read-only runtime, private 32 MiB work and 16 MiB temporary filesystems, and
+seccomp restrictions denying sockets, child processes and namespace changes.
+Host project files and credentials are not mounted. Limits include 256 MiB
+address space, bounded output/files/descriptors, CPU time and a 1–30 second wall
+timeout (default 5 seconds, excluding WSL supervisor startup). Cancellation kills
+the isolated process group. Only system Python's standard library is provided;
+project files, installed application packages, network and subprocesses are
+unavailable. These tools do not change inference processes or model residency.

@@ -28,6 +28,7 @@ export class ExecutionTreeComponent implements OnChanges {
     if (details.open) this.collapsed.delete(node.id); else this.collapsed.add(node.id);
   }
   text(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2); }
+  toolDuration(value: unknown) { return this.duration((value as {duration_ms?: number})?.duration_ms); }
   answer(event: RunEvent) { return typeof event.result === 'string' ? event.result : ''; }
   duration(ms?: number) { return ms === undefined ? '' : `${(ms / 1000).toFixed(2)} s`; }
 }

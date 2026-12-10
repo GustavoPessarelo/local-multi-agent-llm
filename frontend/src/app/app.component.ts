@@ -85,6 +85,8 @@ export class AppComponent implements OnInit, OnDestroy {
   enabledTools: string[] = [];
   toolResourceId: number | null = null;
   toolQuery = 'SELECT * FROM source LIMIT 20';
+  calculatorExpression = '17 * 23';
+  pythonCode = 'print("hello")\nresult = 17 * 23';
   memoryKind: MemoryEntry['kind'] = 'project';
   memoryContent = '';
   memoryQuery = '';
@@ -612,10 +614,21 @@ export class AppComponent implements OnInit, OnDestroy {
     catch (error) { this.fail(error); } finally { this.render(); }
   }
 
-  requestTool() {
-    if (!this.project || !this.selectedTool || !this.toolResourceId) { this.error = 'Selecione uma tool e um resource.'; return; }
-    const arguments_: Record<string, unknown> = {resource_id: Number(this.toolResourceId)};
+  async requestTool() {
+    if (!this.project || !this.selectedTool) return;
+    const compute = ['calculator', 'python_execute'].includes(this.selectedTool);
+    if (!compute && !this.toolResourceId) { this.error = 'Selecione um resource.'; this.render(); return; }
+    const arguments_: Record<string, unknown> = this.selectedTool === 'calculator' ? {expression: this.calculatorExpression} :
+      this.selectedTool === 'python_execute' ? {code: this.pythonCode} : {resource_id: Number(this.toolResourceId)};
     if (this.selectedTool === 'duckdb_query_csv') arguments_['query'] = this.toolQuery;
+    if (!this.tools.find(tool => tool.name === this.selectedTool)?.requiresApproval) {
+      try {
+        const result = await this.api.invoke(this.project.id, this.conversation?.id ?? null, this.selectedTool, arguments_);
+        this.messages = [...this.messages, {role: 'tool', content: JSON.stringify(result.invocation.result, null, 2)}];
+        this.page = 'chat';
+      } catch (error) { this.fail(error); }
+      this.render(); return;
+    }
     this.approval = {id: 0, tool: this.selectedTool, arguments: arguments_, created: false};
     this.render();
   }
@@ -657,7 +670,7 @@ export class AppComponent implements OnInit, OnDestroy {
   nodeModels(node: FlowNode) { return this.modelInfo.map(m => m.id); }
   modelLabel(id: string) { const item = this.modelInfo.find(m => m.id === id); return `${id} · ${item?.precision ?? ''}${item?.supported === false ? ' · indisponível neste backend' : ''}`; }
   modelUnsupported(id: string) { return this.modelInfo.find(m => m.id === id)?.supported === false; }
-  toggleNodeTool(node: FlowNode, name: string) { node.tools = this.toggle(node.tools ?? this.enabledTools, name); this.render(); }
+  toggleNodeTool(node: FlowNode, name: string) { node.tools = this.toggle(node.tools ?? this.enabledTools.filter(item => ['read_resource','pandas_profile_csv','duckdb_query_csv'].includes(item)), name); this.render(); }
   exportGraph() {
     const blob = new Blob([JSON.stringify(this.graph, null, 2)], {type: 'application/json'});
     const url = URL.createObjectURL(blob); const a = document.createElement('a');

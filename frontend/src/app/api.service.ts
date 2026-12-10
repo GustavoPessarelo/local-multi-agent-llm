@@ -6,7 +6,7 @@ export type Project = { id: number; name: string };
 export type Conversation = { id: number; title: string; createdAt: string; updatedAt: string };
 export type ChatMessage = { id?: number; role: 'user' | 'assistant' | 'tool'; content: string; metadata?: Record<string, unknown> };
 export type Resource = { id: number; name: string; sizeBytes: number; preview: string };
-export type Tool = { name: string; displayName: string; description: string; inputSchema: Record<string, string>; requiresApproval: boolean; version: string };
+export type Tool = { name: string; displayName: string; description: string; inputSchema: Record<string, unknown>; requiresApproval: boolean; version: string };
 export type FlowNode = { id: string; name: string; x: number; y: number; systemPrompt: string; model?: string; backend?: string; description?: string; temperature?: number; maxTokens?: number | null; tools?: string[]; memory?: string[]; precisionRole?: string };
 export type FlowEdge = { id: string; source: string; target: string };
 export type FlowGraph = { rootId: string; nodes: FlowNode[]; edges: FlowEdge[] };
@@ -61,7 +61,7 @@ export class ApiService {
   tools() { return firstValueFrom(this.http.get<{tools: Tool[]}>('/api/tools')); }
   models() { return firstValueFrom(this.http.get<{data: ModelInfo[]; active_backend?: string; runtime?: {counters?: Record<string, number>; memory?: {host_weight_bytes: number; allocated_bytes: number; reserved_bytes: number}}}>('/api/models')); }
   async upload(projectId: number, file: File) { const body = new FormData(); body.append('file', file); return firstValueFrom(this.http.post<{resource: Resource}>(`/api/projects/${projectId}/resources`, body)); }
-  invoke(projectId: number, conversationId: number | null, tool: string, arguments_: Record<string, unknown>) { return firstValueFrom(this.http.post<{invocation: {id: number}}>(`/api/projects/${projectId}/tools/invocations`, {tool, conversationId, arguments: arguments_})); }
+  invoke(projectId: number, conversationId: number | null, tool: string, arguments_: Record<string, unknown>) { return firstValueFrom(this.http.post<{invocation: {id: number; status: string; result?: Record<string, unknown>}}>(`/api/projects/${projectId}/tools/invocations`, {tool, conversationId, arguments: arguments_})); }
   approve(id: number) { return firstValueFrom(this.http.post<{invocation: {result: unknown}; assistant: ChatMessage | null; chatRunId?: number}>(`/api/tool-invocations/${id}/approve`, {})); }
   decline(id: number) { return firstValueFrom(this.http.post<{chatRunId?: number}>(`/api/tool-invocations/${id}/decline`, {})); }
   flowTemplates() { return firstValueFrom(this.http.get<{templates: FlowTemplate[]}>('/api/flow-templates')); }
