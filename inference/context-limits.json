@@ -1,0 +1,5 @@
+{
+  "Qwen/Qwen2.5-3B-Instruct": 4096,
+  "Qwen/Qwen2.5-7B-Instruct": 4096,
+  "Qwen/Qwen2.5-0.5B-Instruct": 4096
+}

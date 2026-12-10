@@ -231,6 +231,7 @@ class PyTorchBackend:
         reused = transaction.reused if transaction else 0
         inputs = torch.tensor([prompt[reused:]], dtype=torch.long, device=self.device)
         consumed = prompt[reused:]
+        generated = []
         for _ in range(options.max_tokens):
             if cancelled.is_set():
                 return
@@ -240,8 +241,17 @@ class PyTorchBackend:
             if transaction:
                 transaction.tokens.extend(consumed)
             logits = output.logits[:, -1, :]
+            if options.allowed_tokens is not None:
+                allowed = options.allowed_tokens(generated)
+                allowed = [token for token in allowed if 0 <= token < logits.shape[-1]]
+                if not allowed:
+                    raise ValueError('Structured decoding vocabulary has no valid token.')
+                mask = torch.full_like(logits, float('-inf'))
+                mask[:, allowed] = 0
+                logits = logits + mask
             inputs = self._select_token(logits, options, generator)
             token = inputs.item()
+            generated.append(token)
             consumed = [token]
             if pipeline is not None:
                 pipeline.collect()
@@ -281,11 +291,13 @@ class PyTorchBackend:
                         break
                     if streamer is not None:
                         streamer.put(token)
+                    structured_done = bool(options.stop_on_output and options.stop_on_output(
+                        self.tokenizer.decode(token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)))
                     if on_token is not None:
                         on_token(token_ids, elapsed_ms(step_started, last),
                                  len(token_ids) == options.max_tokens or cancelled.is_set()
-                                 or (streamer is not None and streamer.stopped))
-                    if streamer is not None and streamer.stopped:
+                                 or structured_done or (streamer is not None and streamer.stopped))
+                    if structured_done or (streamer is not None and streamer.stopped):
                         reason = "stop"
                         break
                 if streamer is not None:
@@ -318,11 +330,14 @@ class PyTorchBackend:
                 "request_id": trace.request_id, "run_id": trace.run_id, "agent_id": trace.agent_id,
                 "session_id": trace.session_id,
                 "agent_role": trace.agent_role,
+                "invocation_id": trace.invocation_id, "parent_invocation_id": trace.parent_invocation_id,
                 "attention_kernel": self.attention_kernel,
                 "cuda_allocator": torch.cuda.memory.get_allocator_backend(),
                 "successors": trace.successors, "model": asdict(self.key), "status": status, "finish_reason": reason,
                 "temperature": options.temperature, "top_p": options.top_p, "seed": options.seed,
                 "prompt_tokens": len(prompt), "generated_tokens": len(token_ids),
+                "eos_token_ids": sorted(self.eos_ids),
+                "constrained_decoding": options.allowed_tokens is not None,
                 "queue_and_prepare_ms": elapsed_ms(trace.received_at, started),
                 "prefill_ms": prefill_ms, "decode_ms": decode_ms,
                 "ttft_ms": elapsed_ms(trace.received_at, first) if first is not None else None,

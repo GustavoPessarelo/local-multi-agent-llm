@@ -1,0 +1,119 @@
+{
+  "model": "trtllm/Qwen2.5-3B-Instruct",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Use multiply(17, 23) to calculate the total cost of 17 boxes at 23 dollars each. After receiving the actual tool result, explain the total cost and what the multiplication represents."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_dbbf872ce17a4961bfe15e0f3627f6d9",
+          "type": "function",
+          "function": {
+            "name": "multiply",
+            "arguments": "{\"a\": 17, \"b\": 23}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_dbbf872ce17a4961bfe15e0f3627f6d9",
+      "content": "{\"product\": 391}"
+    },
+    {
+      "role": "assistant",
+      "content": "The total cost of 17 boxes at 23 dollars each is 391 dollars. The multiplication, \\(17 \\times 23\\), represents the total cost by adding 17 to itself 23 times or by adding 23 to itself 17 times."
+    }
+  ],
+  "responses": [
+    {
+      "id": "chatcmpl-fdc7c0b939df44699c9b35437b33a948",
+      "object": "chat.completion",
+      "created": 1796797848,
+      "model": "trtllm/Qwen2.5-3B-Instruct",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_dbbf872ce17a4961bfe15e0f3627f6d9",
+                "type": "function",
+                "function": {
+                  "name": "multiply",
+                  "arguments": "{\"a\": 17, \"b\": 23}"
+                }
+              }
+            ]
+          },
+          "logprobs": null,
+          "finish_reason": "tool_calls",
+          "stop_reason": null,
+          "mm_embedding_handle": null,
+          "disaggregated_params": null,
+          "avg_decoded_tokens_per_iter": 1.0
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 195,
+        "total_tokens": 286,
+        "completion_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 148
+        }
+      },
+      "prompt_token_ids": null,
+      "prompt_token_ids_b64": null
+    },
+    {
+      "id": "chatcmpl-00f3bf6ddd7a4bd399650872faf00dac",
+      "object": "chat.completion",
+      "created": 1796797849,
+      "model": "trtllm/Qwen2.5-3B-Instruct",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "The total cost of 17 boxes at 23 dollars each is 391 dollars. The multiplication, \\(17 \\times 23\\), represents the total cost by adding 17 to itself 23 times or by adding 23 to itself 17 times."
+          },
+          "logprobs": null,
+          "finish_reason": "stop",
+          "stop_reason": null,
+          "mm_embedding_handle": null,
+          "disaggregated_params": null,
+          "avg_decoded_tokens_per_iter": 1.0
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 385,
+        "total_tokens": 448,
+        "completion_tokens": 63,
+        "prompt_tokens_details": {
+          "cached_tokens": 168
+        }
+      },
+      "prompt_token_ids": null,
+      "prompt_token_ids_b64": null
+    }
+  ],
+  "executions": [
+    {
+      "tool_call_id": "call_dbbf872ce17a4961bfe15e0f3627f6d9",
+      "name": "multiply",
+      "arguments": {
+        "a": 17,
+        "b": 23
+      },
+      "result": 391,
+      "schema_validated": true
+    }
+  ],
+  "status": "completed"
+}

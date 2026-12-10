@@ -1,0 +1,46 @@
+<ng-container *ngTemplateOutlet="branch; context: {$implicit: roots}"></ng-container>
+<ng-template #branch let-nodes>
+  <details class="invocation" *ngFor="let node of nodes; trackBy: trackId" [open]="!collapsed.has(node.id)" (toggle)="toggle(node, $event)">
+    <summary><strong>{{ node.name }}</strong><span class="status" [attr.data-status]="node.status">{{ node.status }}</span><small>{{ duration(node.durationMs) }}</small></summary>
+    <div class="invocation-body">
+      <div class="model-info">{{ node.backend }} · {{ node.model }} · {{ node.precision }} <span title="Invocation ID">#{{ node.id.slice(0,8) }}</span></div>
+      <p class="task"><b>Tarefa recebida</b>{{ node.task }}</p>
+      <ng-container *ngFor="let entry of node.entries; trackBy: trackEntry">
+        <ng-container *ngIf="entry.child as child; else eventEntry"><ng-container *ngTemplateOutlet="branch; context: {$implicit: [child]}"></ng-container></ng-container>
+        <ng-template #eventEntry>
+          <div class="entry" *ngIf="entry.event as event" [class.error]="event.error">
+            <small>{{ event.at | date:'HH:mm:ss' }}</small>
+            <ng-container *ngIf="entry.call as call">
+              <details><summary>Chamada · {{ call.function.name }}</summary><pre>{{ call.function.arguments }}</pre><small>{{ call.id }}</small></details>
+            </ng-container>
+            <ng-container [ngSwitch]="event.type">
+              <details *ngSwitchCase="'tool_result'"><summary>Resultado real · {{ event.tool }} · {{ toolDuration(event.result) }}</summary><pre>{{ text(event.result) }}</pre></details>
+              <p *ngSwitchCase="'agent_resumed'">↩ Retorno ao chamador · {{ event.childStatus }}</p>
+              <p *ngSwitchCase="'tool_approval_required'">Aguardando aprovação · {{ event.tool }}</p>
+              <ng-container *ngSwitchCase="'agent_completed'">
+                <div *ngIf="node.parentId && answer(event)" class="specialist-answer"><b>Resposta do especialista ao chamador</b><div class="markdown" [innerHTML]="answer(event) | markdown"></div></div>
+                <p *ngIf="!node.parentId && answer(event)">Resposta do root publicada separadamente na conversa.</p><p *ngIf="!node.parentId && !answer(event)">Execução encerrada sem resposta final.</p>
+              </ng-container>
+              <p *ngSwitchCase="'agent_cancelled'">Execução cancelada.</p>
+              <p *ngSwitchCase="'context_compacted'">Contexto reduzido para o limite do modelo; conteúdo completo persistido.</p>
+              <p *ngSwitchCase="'backend_status'">{{ event.message }}</p>
+              <details *ngSwitchCase="'inference_metrics'"><summary>Residência e memória medidas</summary>
+                <p *ngIf="event.metrics?.residency as residency">Disk loads: {{ residency.disk_loads_for_model }} · Host cache hit: {{ residency.host_cache_hit }} · GPU cache hit: {{ residency.gpu_cache_hit }} · Troca: {{ residency.model_switch_ms | number:'1.1-1' }} ms</p>
+                <p *ngIf="event.metrics?.peak_process_rss_bytes !== undefined">RAM pico: {{ (event.metrics?.peak_process_rss_bytes ?? 0) / 1048576 | number:'1.0-0' }} MiB · GPU pico (dispositivo): {{ (event.metrics?.peak_device_used_bytes ?? 0) / 1048576 | number:'1.0-0' }} MiB</p>
+              </details>
+              <p *ngSwitchCase="'tool_recovery'">Recuperação: {{ event.message }}</p>
+              <p *ngSwitchCase="'delegation_blocked'">Delegação idêntica não repetida sem novas informações.</p>
+            </ng-container>
+            <pre class="error-text" *ngIf="event.error">{{ event.error }}</pre>
+            <details *ngIf="event.diagnostics as diagnostic"><summary>Saída bruta e limites efetivos</summary>
+              <p>Prompt: {{ diagnostic.prompt_tokens }} · Contexto: {{ diagnostic.context_limit }} · Limite solicitado: {{ diagnostic.requested_max_tokens }} · Efetivo: {{ diagnostic.effective_max_tokens }} · Gerados: {{ diagnostic.generated_tokens }} · Fim: {{ diagnostic.finish_reason }} · Formato: {{ diagnostic.tool_format }}</p>
+              <pre>{{ diagnostic.raw_output }}</pre>
+              <small>EOS: {{ diagnostic.eos_token_ids?.join(', ') }}</small>
+              <pre *ngIf="diagnostic.raw_output_with_special_tokens && diagnostic.raw_output_with_special_tokens !== diagnostic.raw_output">{{ diagnostic.raw_output_with_special_tokens }}</pre>
+            </details>
+          </div>
+        </ng-template>
+      </ng-container>
+    </div>
+  </details>
+</ng-template>

@@ -20,9 +20,10 @@ from .local_llm import complete, list_models, stream_chat
 from .memory import create_memory, search_project, serialize_memory
 from .auth import valid_credentials
 from .models import AuditEvent, ChatRun, Conversation, Flow, FlowRun, FlowVersion, MemoryEntry, Message, Project, Resource, ToolDefinition, ToolInvocation
-from .orchestration import FLOW_TEMPLATES, start_flow_run, validate_graph
+from .orchestration import FLOW_TEMPLATES, collaborative_graph, start_flow_run, validate_graph
 from .runtime import append_event, request_cancel
 from .tools import ToolCancelledError, ensure_builtin_tools, execute
+from .worker import worker_status
 
 
 def data(request) -> dict:
@@ -70,7 +71,8 @@ def serialize_chat_run(run: ChatRun, after: int = 0) -> dict:
         "id": run.id,
         "conversationId": run.conversation_id,
         "flowId": run.flow_version.flow_id if run.flow_version_id else None,
-        "flowName": run.flow_version.flow.name if run.flow_version_id else None,
+        "flowName": (run.user_message.metadata.get("flowName") if run.user_message_id else None)
+                    or (run.flow_version.flow.name if run.flow_version_id else None),
         "flowVersion": run.flow_version.version if run.flow_version_id else None,
         "model": run.model,
         "status": run.status,
@@ -155,7 +157,7 @@ def auth_session(request):
 
 @require_GET
 def health(request):
-    return JsonResponse({"ok": True, "provider": "local-openai-compatible"})
+    return JsonResponse({"ok": True, "provider": "local-openai-compatible", "worker": worker_status()})
 
 
 @require_GET
@@ -249,7 +251,9 @@ def should_consider_tools(conversation: Conversation, enabled_tools: list[str]) 
 def messages(request, conversation_id: int):
     conversation = get_object_or_404(Conversation, id=conversation_id)
     if request.method == "GET":
-        return JsonResponse({"messages": [serialize_message(item) for item in conversation.messages.all()]})
+        latest = conversation.chat_runs.select_related("flow_version__flow").order_by("-created_at").first()
+        return JsonResponse({"messages": [serialize_message(item) for item in conversation.messages.all()],
+            "latestRun": serialize_chat_run(latest, (latest.events or [{}])[-1].get("id", 0)) if latest else None})
     if request.method != "POST":
         return JsonResponse({"error": "Método não permitido."}, status=405)
     try:
@@ -257,25 +261,30 @@ def messages(request, conversation_id: int):
     except (ValidationError, ValueError) as error:
         return JsonResponse({"error": str(error)}, status=400)
 
-    user_message = Message.objects.create(conversation=conversation, role="user", content=payload.content)
+    flow = get_object_or_404(Flow, id=payload.flow_id, project=conversation.project)
+    try:
+        version = flow.versions.get(version=payload.flow_version)
+        graph = validate_graph(json.loads(json.dumps(version.graph)))
+        if any(not node.get("model", "").strip() for node in graph["nodes"]):
+            raise ValueError("Configure and save a model for every agent before sending a message.")
+        root = next(node for node in graph["nodes"] if node["id"] == graph["rootId"])
+    except FlowVersion.DoesNotExist:
+        return JsonResponse({"error": "The selected saved playbook version does not exist. Select it again."}, status=400)
+    except (ValueError, TypeError, KeyError) as error:
+        return JsonResponse({"error": str(error)}, status=400)
+
+    user_message = Message.objects.create(conversation=conversation, role="user", content=payload.content,
+        metadata={"flowId": flow.id, "flowName": flow.name, "flowVersion": version.version})
     if conversation.title == "Nova conversa":
         compact = " ".join(payload.content.split())
         conversation.title = compact[:64] + ("…" if len(compact) > 64 else "")
         conversation.save(update_fields=["title", "updated_at"])
-    model = payload.model or settings.LOCAL_LLM_DEFAULT_MODEL
-    version = None
-    if payload.flow_id is not None:
-        flow = get_object_or_404(Flow, id=payload.flow_id, project=conversation.project)
-        try:
-            version = flow.versions.get(version=flow.active_version)
-            validate_graph(json.loads(json.dumps(version.graph)))
-        except FlowVersion.DoesNotExist:
-            return JsonResponse({"error": "O flow não possui uma versão ativa."}, status=400)
     run = ChatRun.objects.create(
         conversation=conversation, user_message=user_message, flow_version=version,
-        model=model, enabled_tools=payload.enabled_tools[:50], profiling_enabled=payload.profiling_enabled,
+        model=root["model"], enabled_tools=payload.enabled_tools[:50], profiling_enabled=payload.profiling_enabled,
     )
-    AuditEvent.objects.create(project=conversation.project, event_type="chat_run_queued", payload={"run_id": run.id, "flow_id": payload.flow_id})
+    AuditEvent.objects.create(project=conversation.project, event_type="chat_run_queued",
+        payload={"run_id": run.id, "flow_id": flow.id, "flow_version": version.version})
     return JsonResponse({"run": serialize_chat_run(run)}, status=202)
 
 
@@ -361,10 +370,12 @@ def tool_invocations(request, project_id: int):
         payload = data(request)
         tool = ToolDefinition.objects.get(name=payload["tool"], enabled=True)
         conversation = Conversation.objects.filter(id=payload.get("conversationId"), project=project).first()
-        invocation = ToolInvocation.objects.create(project=project, conversation=conversation, tool=tool, arguments=payload.get("arguments", {}), status="pending")
+        invocation = ToolInvocation.objects.create(project=project, conversation=conversation, tool=tool, arguments=payload.get("arguments", {}), status="pending" if tool.requires_approval else 'approved')
+        if not tool.requires_approval:
+            execute(invocation)
         AuditEvent.objects.create(project=project, event_type="tool_requested", payload={"invocation_id": invocation.id, "tool": tool.name})
-        return JsonResponse({"invocation": {"id": invocation.id, "status": invocation.status, "tool": serialize_tool(tool), "arguments": invocation.arguments}}, status=201)
-    except (KeyError, ToolDefinition.DoesNotExist, ValidationError, ValueError) as error:
+        return JsonResponse({"invocation": {"id": invocation.id, "status": invocation.status, "tool": serialize_tool(tool), "arguments": invocation.arguments, 'result': invocation.result}}, status=201)
+    except (KeyError, ToolDefinition.DoesNotExist, ValidationError, ValueError, TypeError, ArithmeticError, SyntaxError, RuntimeError) as error:
         return JsonResponse({"error": str(error)}, status=400)
 
 
@@ -372,11 +383,13 @@ def tool_invocations(request, project_id: int):
 @require_POST
 def approve_tool(request, invocation_id: int):
     invocation = get_object_or_404(ToolInvocation, id=invocation_id, status="pending")
+    if not ToolInvocation.objects.filter(pk=invocation.pk, status="pending").update(status="approved"):
+        return JsonResponse({"error": "Tool approval is already being handled."}, status=409)
     invocation.status = "approved"
-    invocation.save(update_fields=["status"])
     AuditEvent.objects.create(project=invocation.project, event_type="tool_approved", payload={"invocation_id": invocation.id})
     try:
-        should_cancel = (lambda: ChatRun.objects.filter(id=invocation.chat_run_id, cancel_requested=True).exists()) if invocation.chat_run_id else None
+        should_cancel = ((lambda: ChatRun.objects.filter(pk=invocation.chat_run_id, cancel_requested=True).exists()) if invocation.chat_run_id else
+                         (lambda: FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=True).exists()) if invocation.flow_run_id else None)
         result = execute(invocation, should_cancel=should_cancel)
         assistant = None
         if invocation.conversation_id and not invocation.flow_run_id and not invocation.chat_run_id:
@@ -389,7 +402,8 @@ def approve_tool(request, invocation_id: int):
             except Exception as error:
                 assistant = Message.objects.create(conversation=invocation.conversation, role="assistant", content=f"A tool foi concluída, mas o modelo não pôde sintetizar a resposta: {error}")
         if invocation.flow_run_id:
-            start_flow_run(invocation.flow_run_id)
+            if FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=False).update(status="queued"):
+                start_flow_run(invocation.flow_run_id)
         if invocation.chat_run_id:
             chat_run = invocation.chat_run
             if not chat_run.cancel_requested:
@@ -402,17 +416,21 @@ def approve_tool(request, invocation_id: int):
         return JsonResponse({"invocation": {"id": invocation.id, "status": invocation.status, "result": result}, "assistant": serialize_message(assistant) if assistant else None, "flowRunId": invocation.flow_run_id, "chatRunId": invocation.chat_run_id})
     except ToolCancelledError as error:
         invocation.status = "cancelled"
-        invocation.result = {"error": str(error)}
+        invocation.result = {**invocation.result, "error": str(error)}
         invocation.completed_at = timezone.now()
         invocation.save(update_fields=["status", "result", "completed_at"])
         AuditEvent.objects.create(project=invocation.project, event_type="tool_cancelled", payload={"invocation_id": invocation.id})
         return JsonResponse({"error": str(error), "cancelled": True}, status=409)
     except Exception as error:
         invocation.status = "failed"
-        invocation.result = {"error": str(error)}
+        invocation.result = {**invocation.result, "error": str(error)}
         invocation.completed_at = timezone.now()
         invocation.save(update_fields=["status", "result", "completed_at"])
         AuditEvent.objects.create(project=invocation.project, event_type="tool_failed", payload={"invocation_id": invocation.id, "error": str(error)})
+        if invocation.chat_run_id:
+            ChatRun.objects.filter(pk=invocation.chat_run_id, cancel_requested=False).update(status="queued")
+        if invocation.flow_run_id and FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=False).update(status="queued"):
+            start_flow_run(invocation.flow_run_id)
         return JsonResponse({"error": str(error)}, status=400)
 
 
@@ -425,7 +443,8 @@ def decline_tool(request, invocation_id: int):
     invocation.save(update_fields=["status", "completed_at"])
     AuditEvent.objects.create(project=invocation.project, event_type="tool_declined", payload={"invocation_id": invocation.id})
     if invocation.flow_run_id:
-        start_flow_run(invocation.flow_run_id)
+        if FlowRun.objects.filter(pk=invocation.flow_run_id, cancel_requested=False).update(status="queued"):
+            start_flow_run(invocation.flow_run_id)
     if invocation.chat_run_id:
         chat_run = invocation.chat_run
         if not chat_run.cancel_requested:
@@ -437,7 +456,7 @@ def decline_tool(request, invocation_id: int):
 
 @require_GET
 def flow_templates(request):
-    return JsonResponse({"templates": FLOW_TEMPLATES})
+    return JsonResponse({"templates": [{"key": "collaborative-agents", "name": "Collaborative agents", "description": "Root, analyst, implementer and optional reviewer. Calls are chosen by the model.", "graph": collaborative_graph()}, *FLOW_TEMPLATES]})
 
 
 @csrf_exempt
@@ -449,7 +468,7 @@ def flows(request, project_id: int):
         return JsonResponse({"error": "Método não permitido."}, status=405)
     try:
         payload = data(request)
-        template = next((item for item in FLOW_TEMPLATES if item["key"] == payload.get("templateKey")), None)
+        template = next((item for item in [{"key": "collaborative-agents", "name": "Collaborative agents", "description": "Dynamic collaboration through call_agent", "graph": collaborative_graph()}, *FLOW_TEMPLATES] if item["key"] == payload.get("templateKey")), None)
         graph = validate_graph(json.loads(json.dumps(template["graph"] if template else payload.get("graph", {}))))
         name = str(payload.get("name") or (template["name"] if template else "Novo fluxo")).strip()[:120]
         description = str(payload.get("description") or (template["description"] if template else "")).strip()[:2_000]

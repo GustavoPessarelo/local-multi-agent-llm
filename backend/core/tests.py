@@ -14,7 +14,12 @@ from .models import ChatRun, Flow, FlowRun, FlowVersion, MemoryEntry, Message, P
 from .orchestration import FLOW_TEMPLATES, execute_flow, validate_graph
 from .management.commands.seed_demo_flow import non_linear_routing_graph
 from .runtime import execute_chat_run, request_cancel
+from .test_agent_loop import call as tool_call, final as agent_final
 from .tools import ensure_builtin_tools, execute
+
+
+def agent_responses(values):
+    yield from values
 
 
 class GatewaySecurityTests(TestCase):
@@ -51,6 +56,15 @@ class ToolExecutionTests(TestCase):
 
 
 class ApiWorkflowTests(TestCase):
+    def setUp(self):
+        for name, kwargs in [
+            ("core.local_llm.count_chat_tokens", {"return_value": {"prompt_tokens": 100, "context_limit": 4096}}),
+            ("core.agent_loop.memory_context", {"return_value": ""}),
+        ]:
+            mock = patch(name, **kwargs)
+            mock.start()
+            self.addCleanup(mock.stop)
+
     def test_per_agent_models_survive_versioning_and_reach_the_client(self):
         project = Project.objects.create(name="Models")
         graph = validate_graph({
@@ -68,20 +82,18 @@ class ApiWorkflowTests(TestCase):
         message = Message.objects.create(conversation=conversation, role="user", content="17 times 19")
         run = ChatRun.objects.create(conversation=conversation, user_message=message,
                                     flow_version=version, model="default")
-        responses = [iter(["DELEGATE specialist\n17 times 19"]),
-                     iter(["DELEGATE reviewer\n323"]), iter(["FINAL\n323"])]
-        with patch("core.runtime.stream_chat", side_effect=responses) as stream:
-            with patch("core.runtime.memory_context", return_value=""):
+        responses = [agent_responses([tool_call("specialist", "17 times 19")]), agent_responses([tool_call("reviewer", "323")]),
+                     agent_responses([agent_final("323")]), agent_responses([agent_final("323")]), agent_responses([agent_final("323")])]
+        with patch("core.local_llm.stream_structured_chat", side_effect=responses) as stream:
+            with patch("core.agent_loop.memory_context", return_value=""):
                 execute_chat_run(run.id)
         self.assertEqual([call.args[0] for call in stream.call_args_list],
-                         ["router-small", "specialist-large", "default"])
-        self.assertEqual(stream.call_args_list[0].kwargs["successors"],
-                         [{"agent_id": "specialist", "model": "specialist-large", "parent_agent_id": "router", "depth": 1},
-                          {"agent_id": "reviewer", "model": "default", "parent_agent_id": "specialist", "depth": 2}])
+                         ["router-small", "specialist-large", "default", "specialist-large", "router-small"])
+        self.assertEqual(stream.call_args_list[0].kwargs["successors"][0]["model"], "specialist-large")
         self.assertEqual(stream.call_args_list[0].kwargs["graph_id"], str(version.id))
-        self.assertEqual(stream.call_args_list[0].kwargs["session_id"], run.conversation_id)
+        self.assertIn(str(run.id), stream.call_args_list[0].kwargs["session_id"])
         self.assertEqual(stream.call_args_list[0].kwargs["agent_role"], "routing")
-        self.assertTrue(stream.call_args_list[0].kwargs["route_protocol"])
+        self.assertNotIn("route_protocol", stream.call_args_list[0].kwargs)
         run.refresh_from_db()
         self.assertEqual(run.output, "323")
         saved = self.client.post(f"/api/flows/{flow.id}/versions", json.dumps({"graph": graph}),
@@ -89,13 +101,13 @@ class ApiWorkflowTests(TestCase):
         self.assertEqual(saved.status_code, 201)
         self.assertEqual(saved.json()["version"]["graph"]["nodes"][0]["model"], "router-small")
 
-    def test_demo_seed_creates_four_idempotent_flows(self):
+    def test_demo_seed_creates_five_idempotent_flows(self):
         call_command("seed_demo_flow", verbosity=0)
         call_command("seed_demo_flow", verbosity=0)
         project = Project.objects.get(name="Exemplo multiagente")
-        self.assertEqual(project.flows.count(), 4)
-        self.assertEqual(FlowVersion.objects.filter(flow__project=project).count(), 4)
-        self.assertEqual(project.conversations.count(), 4)
+        self.assertEqual(project.flows.count(), 5)
+        self.assertEqual(FlowVersion.objects.filter(flow__project=project).count(), 5)
+        self.assertEqual(project.conversations.count(), 5)
 
     def test_agent_graph_requires_root_and_rejects_cycle(self):
         graph = {"rootId": "a", "nodes": [{"id": "a", "name": "A", "systemPrompt": "A", "x": 0, "y": 0}, {"id": "b", "name": "B", "systemPrompt": "B", "x": 1, "y": 1}], "edges": [{"id": "1", "source": "a", "target": "b"}]}
@@ -109,10 +121,10 @@ class ApiWorkflowTests(TestCase):
         conversation = project.conversations.create(title="Chat")
         message = Message.objects.create(conversation=conversation, role="user", content="Olá")
         run = ChatRun.objects.create(conversation=conversation, user_message=message, model="local")
-        with patch("core.runtime.stream_chat", return_value=iter(["Olá", " local"])):
+        with patch("core.local_llm.stream_structured_chat", return_value=agent_responses([agent_final("Olá local")])):
             execute_chat_run(run.id)
         run.refresh_from_db()
-        self.assertEqual(run.status, "completed")
+        self.assertEqual(run.status, "completed", run.error)
         self.assertEqual(run.output, "Olá local")
         assistant = conversation.messages.get(role="assistant", content="Olá local")
         self.assertEqual(assistant.metadata["chatRunId"], run.id)
@@ -135,16 +147,16 @@ class ApiWorkflowTests(TestCase):
         version = FlowVersion.objects.create(flow=flow, version=1, graph=FLOW_TEMPLATES[0]["graph"])
         run = ChatRun.objects.create(conversation=conversation, user_message=user_message, flow_version=version, model="local")
         responses = [
-            iter(["DELEGATE executor\nTASK: faça um rascunho"]),
-            iter(["DELEGATE reviewer\nTASK: revise o rascunho"]),
-            iter(["FINAL\nResposta revisada"]),
+            agent_responses([tool_call("executor", "faça um rascunho")]),
+            agent_responses([tool_call("reviewer", "revise o rascunho")]),
+            agent_responses([agent_final("Resposta revisada")]), agent_responses([agent_final("Resposta revisada")]), agent_responses([agent_final("Resposta revisada")]),
         ]
-        with patch("core.runtime.stream_chat", side_effect=responses):
-            with patch("core.runtime.memory_context", return_value=""):
+        with patch("core.local_llm.stream_structured_chat", side_effect=responses):
+            with patch("core.agent_loop.memory_context", return_value=""):
                 execute_chat_run(run.id)
         run.refresh_from_db()
         assistant = conversation.messages.get(role="assistant")
-        self.assertEqual(run.status, "completed")
+        self.assertEqual(run.status, "completed", run.error)
         self.assertEqual(assistant.content, "Resposta revisada")
         self.assertEqual([item["name"] for item in assistant.metadata["traceAgents"]], ["Planejador", "Executor", "Revisor"])
         self.assertEqual(len([item for item in run.events if item["type"] == "delegated"]), 2)
@@ -158,12 +170,12 @@ class ApiWorkflowTests(TestCase):
         version = FlowVersion.objects.create(flow=flow, version=1, graph=non_linear_routing_graph())
         run = ChatRun.objects.create(conversation=conversation, user_message=user_message, flow_version=version, model="local")
         responses = [
-            iter(["DELEGATE data\nTASK: Rota escolhida: data. Motivo operacional: a solicitação pede análise de CSV. Analise este CSV de vendas."]),
-            iter(["DELEGATE reviewer\nTASK: A análise indica crescimento de vendas."]),
-            iter(["FINAL\nA análise indica crescimento de vendas."]),
+            agent_responses([tool_call("data", "Analise este CSV de vendas")]), agent_responses([tool_call("reviewer", "Revise a análise")]),
+            agent_responses([agent_final("A análise indica crescimento de vendas.")]),
+            agent_responses([agent_final("A análise indica crescimento de vendas.")]), agent_responses([agent_final("A análise indica crescimento de vendas.")]),
         ]
-        with patch("core.runtime.stream_chat", side_effect=responses):
-            with patch("core.runtime.memory_context", return_value=""):
+        with patch("core.local_llm.stream_structured_chat", side_effect=responses):
+            with patch("core.agent_loop.memory_context", return_value=""):
                 execute_chat_run(run.id)
         run.refresh_from_db()
         events = [item for item in run.events if item["type"] == "agent_started"]
@@ -179,16 +191,16 @@ class ApiWorkflowTests(TestCase):
 
         def stream(model, messages, *, run_id, agent_id, on_metrics, **kwargs):
             self.assertEqual((run_id, agent_id), (run.id, "single"))
-            yield "OK"
+            yield agent_final("OK")
             on_metrics({"prompt_tokens": 12, "generated_tokens": 2, "ttft_ms": 54.5})
 
         with TemporaryDirectory() as temp:
             root = Path(temp)
             with override_settings(DATA_ROOT=root, PROFILING_ROOT=root / "profiling"):
-                with patch("core.runtime.stream_chat", side_effect=stream):
+                with patch("core.local_llm.stream_structured_chat", side_effect=stream):
                     execute_chat_run(run.id)
             run.refresh_from_db()
-            self.assertEqual(run.status, "completed")
+            self.assertEqual(run.status, "completed", run.error)
             self.assertTrue(run.profiling_file.startswith("profiling/Perfil-local_"))
             profile = json.loads((root / run.profiling_file).read_text(encoding="utf-8"))
             self.assertEqual(profile["inference"][0]["generated_tokens"], 2)
@@ -215,12 +227,13 @@ class ApiWorkflowTests(TestCase):
         flow = Flow.objects.create(project=project, name="Pipeline", active_version=1)
         version = FlowVersion.objects.create(flow=flow, version=1, graph=FLOW_TEMPLATES[0]["graph"])
         run = FlowRun.objects.create(flow_version=version, task="Crie uma função soma")
-        with patch("core.orchestration.complete", side_effect=["Plano", "Implementação", "Resposta revisada"]):
+        with patch("core.local_llm.stream_structured_chat", side_effect=[agent_responses([tool_call("executor")]),
+            agent_responses([tool_call("reviewer")]), agent_responses([agent_final("Resposta revisada")]), agent_responses([agent_final("Implementação")]), agent_responses([agent_final("Resposta revisada")])]):
             execute_flow(run.id)
         run.refresh_from_db()
-        self.assertEqual(run.status, "completed")
+        self.assertEqual(run.status, "completed", run.error)
         self.assertEqual(run.output, "Resposta revisada")
-        self.assertEqual(len([item for item in run.trace if item["status"] == "completed"]), 3)
+        self.assertEqual(len([item for item in run.trace if item.get("status") == "completed"]), 3)
         self.assertTrue(project.memories.filter(kind="episodic", source_id=str(run.id)).exists())
 
     def test_conversation_can_be_renamed(self):

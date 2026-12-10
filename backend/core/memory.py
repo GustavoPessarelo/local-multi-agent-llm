@@ -65,6 +65,8 @@ def memory_context(project: Project, query: str, kinds: list[str]) -> str:
     allowed = {kind for kind in kinds if kind in {"episodic", "long_term", "project"}}
     if not allowed:
         return ""
+    if not project.memories.filter(kind__in=allowed).exists():
+        return ""
     matches = [item for item in search_project(project, query, 8) if item["type"] == "memory" and item["kind"] in allowed]
     return "\n".join(f"- [{item['kind']}] {item['content']}" for item in matches)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from django.core.management.base import BaseCommand
 
 from core.models import Conversation, Flow, FlowVersion, Project
-from core.orchestration import validate_graph
+from core.orchestration import collaborative_graph, validate_graph
 
 
 DEMO_PROJECT = "Exemplo multiagente"
@@ -93,6 +93,7 @@ def non_linear_routing_graph() -> dict:
 
 
 DEMOS = [
+    {"name": "Collaborative agents", "description": "Root, analyst, implementer and optional reviewer; dynamic call_agent collaboration.", "conversation": "Collaborative demonstration", "graph": collaborative_graph},
     {"name": "Demonstração — Planejar, redigir e revisar", "description": "Planejador → Redator → Revisor, para textos e explicações revisadas.", "conversation": "Teste: redação revisada", "graph": reviewed_writing_graph},
     {"name": "Laboratório de código — Arquitetura, implementação e QA", "description": "Arquiteto → Desenvolvedor → QA, para produzir e revisar código.", "conversation": "Teste: laboratório de código", "graph": code_lab_graph},
     {"name": "Conselho crítico — Análise, crítica e síntese", "description": "Analista → Crítico → Sintetizador, para decisões e comparações com trade-offs.", "conversation": "Teste: conselho crítico", "graph": critical_council_graph},
@@ -114,12 +115,13 @@ class Command(BaseCommand):
             )
             graph = demo["graph"]()
             active = flow.versions.filter(version=flow.active_version).first()
-            if active is None or active.graph != graph:
+            if active is None:
                 version_number = (flow.versions.order_by("-version").values_list("version", flat=True).first() or 0) + 1
                 FlowVersion.objects.create(flow=flow, version=version_number, graph=graph)
                 flow.active_version = version_number
-            flow.description = demo["description"]
-            flow.save(update_fields=["active_version", "description", "updated_at"])
+            if active is None:
+                flow.description = demo["description"]
+                flow.save(update_fields=["active_version", "description", "updated_at"])
             Conversation.objects.get_or_create(project=project, title=demo["conversation"])
             created_flows.append(flow)
 

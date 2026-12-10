@@ -37,6 +37,8 @@ class GenerationOptions:
     top_p: float = 1.0
     seed: int | None = None
     stop: tuple[str, ...] = ()
+    stop_on_output: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
+    allowed_tokens: Callable[[list[int]], list[int]] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,8 @@ class RequestTrace:
     route_protocol: bool = False
     session_id: str | None = None
     agent_role: str | None = None
+    invocation_id: str | None = None
+    parent_invocation_id: str | None = None
 
 
 @dataclass

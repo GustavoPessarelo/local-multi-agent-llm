@@ -1,1226 +1,161 @@
 # Local Agent Studio
 
-Plataforma local em Angular e Django para conversar com LLMs, executar tools e
-montar sistemas multiagentes em um canvas low-code. A aplicação usa somente um
-servidor de inferência OpenAI-compatible em loopback e rejeita endpoints de
-modelos externos.
+A local LLM inference runtime with CPU weight offloading, persistent model and KV
+caches, asynchronous CUDA transfers and multiple serving backends. An Angular/Django
+application runs recursive agent workflows against it, creating model switches,
+repeated prefixes and tool calls that exercise the runtime.
 
-## Inference optimizations
+The custom PyTorch engine targets a single consumer GPU with more model weights
+than available VRAM. It keeps prepared weights in host RAM, moves active layers to
+the GPU and reuses models and cached prefixes across requests. vLLM and TensorRT-LLM
+are available through the same local OpenAI-compatible gateway.
 
-Local Agent Studio combines the existing Angular/Django agent application with
-a graph-aware heterogeneous inference engine. The engineering target is one
-RTX 5070 (12 GB), a Ryzen 9 7950X and 64 GB host RAM: run models larger than
-VRAM, reduce weight transfers, and retain useful model and KV state under
-explicit memory budgets. Qwen2.5 0.5B, 3B and 7B checkpoints are reused locally.
-The application retains its OpenAI-compatible API and per-agent model selection.
+## How it works
 
-| Stage | Implemented capability | Execution status |
-|---|---|---|
-| 1 | Direct PyTorch BF16 autoregressive inference, streaming and timing | Windows GPU baseline |
-| 2 | Explicit layer placement, CPU execution and on-demand CPU-weight offload | 3B and larger-than-VRAM 7B BF16 executed |
-| 3 | Shared GPU/RAM registry; cached CPU masters; on-demand, LRU, LFU and cost policies | Matched model-access replays |
-| 4 | Pinned pools, nonblocking CUDA streams/events, double buffering, packed staging and layer lookahead | CUDA-event/profiler measurements |
-| 5 | Reachable-successor model prediction, cost-aware residency, early DELEGATE prefetch and cancellation | Deterministic, branching, repeated and wrong-route traces; offline oracle reference |
-| 6 | Persistent token-prefix KV reuse, pooling, CPU/GPU placement, cost-aware eviction and joint admission | Matched 2K workloads plus separate 2K–32K capacity experiments |
-| 7 | Packed INT8/INT4/NF4, per-module mixed precision and calibrated request-boundary adaptive selection | Static variants measured; adaptive end-to-end validation remains unfinished |
-| 8 | OpenAI gateway, backend-qualified model IDs, isolated native-engine launchers | Windows PyTorch, WSL2 vLLM 3B/7B BF16 and TensorRT-LLM 1.3.0 PyTorch-executor 3B BF16 executed and benchmarked; compiled TensorRT engines and TRT-LLM 7B unvalidated |
-
-### Main measured results
-
-These are **separate experiments**, not successive multipliers on one benchmark.
-Steps 1–7 ran on Windows; vLLM ran on Ubuntu WSL2. Most results are small warm
-replays, not production-scale estimates. Exact values, sample counts and source
-SHA-256 hashes are retained in [the plotting data](docs/figures/measurements.json).
-
-| Experiment | Saved result | Interpretation |
-|---|---|---|
-| 3B BF16 placement, same 11 agent calls and 8 GiB GPU budget | Peak CUDA allocation **5.81 → 4.74 GiB**; generation time **3.54 → 12.73 s** with weight offload | A memory–latency trade-off, not a speed improvement; warmup/load excluded |
-| Step 3 residency, same 12-request trace | On-demand **26.08 s**, LRU **23.05 s** | **1.13×** replay speedup; one warm trace per policy |
-| Step 4 CUDA, LRU validated ablation | Sync → packed: exposed layer-transfer wait **13.47 → 11.42 s**; replay **22.62 → 20.06 s** | **15.3%** less exposed wait and **1.13×** replay speedup; one run/stage |
-| Step 5 deterministic chain, two runs/policy | Cost **22.70 s**, graph prefetch **21.68 s**; switch H2D including speculation **28.46 → 25.70 GiB** | Modest **1.05×** latency gain; graph prefetch does not consistently beat LRU on every trace |
-| Step 6 3B BF16, warm 8K capacity request | DynamicCache TTFT **1,054 → 525 ms** with joint prefix caching; **8,183/8,184** prompt tokens reused | **2.01×** TTFT speedup, one paired sample; at 2K, restore overhead instead increased TTFT **234 → 390 ms** |
-| Step 7 7B weights | BF16 **14.185 GiB** → NF4 **4.514 GiB** | **3.14×** weight compression; NF4 weights fit the existing 5 GiB placement budget without CPU weight layers |
-| Step 7 matched model replay, two runs | BF16 **20.52 s** → NF4 **9.05 s**; 7B mean TPOT **783.6 → 34.6 ms** | **2.27×** replay speedup; precision and quality change, so token equivalence is not claimed |
-
-![Packed weight footprints](docs/figures/01_quantization_memory.png)
-
-The small Step 8 comparison uses Qwen2.5-3B-Instruct BF16, context 2048, greedy
-generation (temperature 0, seed 42), two warm serial 32-token requests and one
-batch of three concurrent requests. These are **Windows PyTorch versus WSL2
-vLLM and TensorRT-LLM configurations**, not a controlled engine-only comparison. The Windows
-environment used PyTorch 2.10.0+cu128; the successful vLLM environment used
-vLLM 0.35.0 and PyTorch 2.14.0+cu130 with eager execution. TensorRT-LLM 1.3.0
-used its optimized **PyTorch executor**, Ubuntu 24.04 WSL2 and CUDA Toolkit 13.4.
-This is distinct from our custom PyTorch engine and from a compiled TensorRT
-engine built with `trtllm-build`; the compiled-engine workflow was not tested.
-
-| Configuration | TTFT (ms) | TPOT (ms) | Serial tokens/s | Request latency (s) | Peak device VRAM / process-tree RAM (GiB) | Concurrency-3 tokens/s |
-|---|---:|---:|---:|---:|---:|---:|
-| PyTorch / Windows | 102.09 | 43.25 | 20.24 | 1.583 | 9.26 / 6.35 | 22.45 |
-| vLLM / Ubuntu WSL2 | 58.09 | 30.19 | 32.39 | 0.994 | 10.77 / 4.15 | 76.45 |
-| TensorRT-LLM PyTorch executor / Ubuntu WSL2 | 17.39 | 11.70 | 84.12 | 0.380 | 11.10 / 6.46 | 230.55 |
-
-The recorded vLLM configuration delivered **1.60×** serial and **3.41×**
-concurrent throughput, while using more device VRAM. TTFT/TPOT are observed
-from HTTP text streaming and actual output token counts; text buffering means
-they are not exact device token timestamps. Memory is sampled every 20 ms
-during the warm workload: device usage includes display allocations and RSS
-sums process trees, potentially double-counting shared pages. OS memory
-accounting and runtime versions differ. No cold-load peak is inferred. Raw
-sources are `data/inference/step8/` files `pytorch-3b.json`,
-`vllm-3b-bf16.json` and `trtllm-3b-bf16.json`. The TensorRT-LLM configuration
-delivered 84.12 serial and 230.55 concurrent tokens/s in this saved small run.
-Batching, KV cache handling, kernels, graph behavior, OS and runtime settings
-were not individually ablated: **individual optimization contributions have
-not been isolated**. These results compare complete recorded configurations.
-
-### Additional bounded vLLM runs
-
-The remaining runs reused `~/venvs/vllm` and the original local checkpoints,
-without dependency installation, with only one GPU engine running at a time.
-Each uses the existing runner: one excluded warmup, two serial 32-token
-requests and one batch of three concurrent requests, context 2048, seed 42,
-temperature 0. These are small descriptive comparisons.
-
-| Configuration | TTFT (ms) | TPOT (ms) | Serial tokens/s | Request latency (s) | Peak device VRAM / process-tree RAM (GiB) | Concurrency-3 tokens/s |
-|---|---:|---:|---:|---:|---:|---:|
-| PyTorch 7B / Windows | 914.78 | 802.14 | 1.20 | 26.561 | 10.82 / 20.54 | 1.23 |
-| vLLM 7B / WSL2, native CPU offload | 2227.96 | 1080.51 | 0.90 | 35.724 | 10.60 / 13.95 | 2.55 |
-
-The 7B vLLM run uses BF16, eager execution, `--cpu-offload-gb 10`, native
-UVA offloading, `--gpu-memory-utilization 0.67` and `--max-num-seqs 3`.
-Its saved file is `data/inference/step8/vllm-7b-bf16-offload.json`.
-Serial throughput is lower than the Windows PyTorch reference, while native
-batching improves concurrent throughput. OS, memory placement and offload
-mechanisms differ; this is not an isolated kernel/offload implementation test.
-Warmup/model-load times are excluded. Memory uses the same sampled scopes
-described above, with shared-page double-counting possible in process-tree RSS.
-
-The single 3B CUDA Graphs attempt did not produce a completed benchmark within
-the brief attempt limit. Its limitation and startup log are retained under
-`data/inference/step8/`; no CUDA Graphs performance number is inferred.
-
-The bounded application check reported a limitation; see
-`data/inference/step8/vllm-application-check.json`.
-
-TensorRT-LLM 3B BF16 execution and benchmarking are now complete; its compiled
-TensorRT engine workflow and all 7B configurations remain unvalidated. No
-additional benchmark configurations or eager reruns were used for documentation.
-Regenerate only the affected figures with:
-
-```powershell
-python experiments/plot_inference.py --figures 8 10
+```mermaid
+flowchart TD
+    UI[Angular: chat, playbooks and execution tree] --> API[Django and persistent agent worker]
+    API --> DB[(SQLite: runs, memory and tool results)]
+    API --> Tools[Calculator and approved Python sandbox]
+    API --> Gateway[Local OpenAI-compatible gateway]
+    Gateway --> PyTorch[Custom PyTorch runtime]
+    Gateway --> Native[vLLM or TensorRT-LLM]
+    PyTorch --> Registry[Host RAM: prepared models and precision variants]
+    Registry --> Scheduler[Placement, eviction and graph-aware prefetch]
+    Scheduler --> Transfers[Pinned memory, packed async transfers and double buffering]
+    Transfers --> GPU[GPU: active weights, KV cache and workspace]
+    PyTorch --> KV[Persistent prefix KV cache]
+    KV --> GPU
 ```
 
-![PyTorch, vLLM and TensorRT-LLM PyTorch-executor comparison](docs/figures/08_pytorch_vllm.png)
+One backend is selected at launch. The PyTorch registry retains CPU weights across
+model switches and chat runs, while GPU eviction reclaims inactive weights and KV
+state. Memory admission accounts for weights, cache growth, transfer buffers and
+workspace. Packed transfers and CUDA streams overlap layer preparation with useful
+work; graph hints help choose models to retain or prefetch.
 
-### Quality and experimental boundaries
+Weight formats include BF16, INT8, INT4, NF4 and per-module mixed precision.
+Token-level constrained decoding produces structured tool calls with permitted
+tool names and agent IDs. The application executes authorized calls and returns
+their real results to the model. Graph edges define delegation permissions, and
+each caller resumes after its child returns.
 
-The expanded quantization quality pilot has **32 held-out direct tasks per
-model/variant**, separate from calibration, spanning routing, reasoning, coding
-and final-answer formatting. BF16 scored **18/32 (3B)** and **16/32 (7B)**;
-NF4 scored **16/32** for both. Selective mixed precision scored **16/32 (3B)**
-and **18/32 (7B)**. These small descriptive results do not establish a
-2-percentage-point non-inferiority margin or broad reasoning/coding quality.
-The quality figure includes Wilson intervals, not confidence intervals on
-paired differences.
+See [runtime internals](docs/inference.md) for placement, transfers, caching and
+backend details, and [benchmarks](docs/benchmarks.md) for the saved comparisons.
 
-Application DELEGATE/FINAL protocol quality is a separate, weaker result:
-on the same first 12 workflow fixtures, INT8 completed **5/12** correctly,
-INT4 **2/12**, mixed **2/12**, and NF4 **4/12**. All these attempts reached
-completion; completion is not functional success. The BF16 application run
-had **32/33 infrastructure failures** and is excluded from the workflow
-latency comparison. A faster incorrect workflow is not a quality improvement.
-No adaptive-policy benchmark or successful multi-model quantized co-residency
-experiment is claimed. TensorRT-LLM validation covers only the existing 3B BF16
-checkpoint, context 2048 and the small serial/concurrency-three workload with
-its PyTorch executor. Compiled TensorRT engines, TRT-LLM 7B, other precisions,
-longer contexts and higher concurrency remain unvalidated. Multi-GPU execution
-is outside the implemented scope.
+## Results
 
-![KV reuse and context capacity](docs/figures/05_kv_reuse.png)
+Experiments used an RTX 5070 with 12 GB VRAM, a Ryzen 9 7950X and 64 GB DDR5 RAM.
+The custom runtime ran on Windows; vLLM and TensorRT-LLM ran on Ubuntu 24.04 WSL2.
 
-### Figures and reproduction
+Qwen2.5-7B BF16 weights occupied 14.19 GiB. NF4 reduced that to 4.51 GiB, allowing
+all weights to fit within the tested 5 GiB placement budget instead of streaming
+24 layers from CPU memory. Mean decode latency fell from 783.6 to 34.6 ms/token:
+a **22.6× improvement**. The complete mixed-model replay improved from 20.52 to
+9.05 seconds, or **2.27×**, across two warm 12-request runs with 8 output tokens
+per request. The large decode gain came from eliminating repeated weight transfers.
 
-All figures use English labels, explicit units, colorblind-accessible colors,
-300-DPI PNG exports and editable SVG text. Sources are only saved artifacts;
-the plotting script does not import inference code, load models or use CUDA.
-Resumed replay files use the last record per request index. Graph cases and
-long-context KV configurations are kept separate; speedup ratios are never
-multiplied across stages. No missing measurement is filled with a zero.
+![Weight formats and decode latency](docs/figures/02_quantization_decode.png)
 
-| Figure | PNG | SVG |
-|---|---|---|
-| Quantization vs. packed weight footprint | [01](docs/figures/01_quantization_memory.png) | [SVG](docs/figures/01_quantization_memory.svg) |
-| Quantization vs. decode latency | [02](docs/figures/02_quantization_decode.png) | [SVG](docs/figures/02_quantization_decode.svg) |
-| Quantization vs. workflow latency | [03](docs/figures/03_quantization_workflow.png) | [SVG](docs/figures/03_quantization_workflow.svg) |
-| CUDA transfer optimization | [04](docs/figures/04_cuda_transfers.png) | [SVG](docs/figures/04_cuda_transfers.svg) |
-| KV reuse, context capacity and TTFT | [05](docs/figures/05_kv_reuse.png) | [SVG](docs/figures/05_kv_reuse.svg) |
-| Residency and graph scheduling | [06](docs/figures/06_residency_graph.png) | [SVG](docs/figures/06_residency_graph.svg) |
-| Preliminary quality–performance trade-off | [07](docs/figures/07_quality_performance.png) | [SVG](docs/figures/07_quality_performance.svg) |
-| PyTorch / vLLM / TensorRT-LLM PyTorch-executor comparison | [08](docs/figures/08_pytorch_vllm.png) | [SVG](docs/figures/08_pytorch_vllm.svg) |
-| Independently normalized speedups | [09](docs/figures/09_normalized_speedups.png) | [SVG](docs/figures/09_normalized_speedups.svg) |
-| Concurrent throughput | [10](docs/figures/10_concurrent_throughput.png) | [SVG](docs/figures/10_concurrent_throughput.svg) |
+Other useful results:
 
-With an existing Python environment containing Matplotlib and NumPy:
+- Packed CUDA transfers reduced exposed copy wait from 13.47 to 11.42 seconds;
+  the same replay fell from 22.62 to 20.06 seconds.
+- LRU model residency reduced a 12-request replay from 26.08 to 23.05 seconds.
+- Prefix reuse reduced 8K-context TTFT from 1,054 to 525 ms. At 2K, restoration
+  overhead made reuse slower: 234 to 390 ms.
+- Saved model-switch checks reused prepared host weights throughout
+  3B → 7B → 0.5B → 7B → 3B, without additional checkpoint loads.
 
-```powershell
-# Re-extract the existing local artifacts and render all ten figures:
-python experiments/plot_inference.py
-# Render from committed derived values when private raw artifacts are absent:
-python experiments/plot_inference.py --snapshot docs/figures/measurements.json
-```
+The optimizations have different break-even points. NF4 slowed the already-fitting
+3B model, and graph prefetch did not consistently beat LRU. These are separate,
+small experiments; quantization also changes numerical precision. The benchmark
+notes include task-quality results and the settings needed to interpret each run.
 
-The selected source families are `offload-final`, `multi-step3-final`,
-`cuda-step4/validated`, `graph-step5-matched`, `kv-step6-capacity-async`,
-`quant-step7` and `step8`. The 2K–32K KV capacity plots specifically use cuDNN
-SDPA, `cudaMallocAsync` and a 2 GiB host KV sublimit within the 32 GiB host
-budget; they are not merged with the default-attention 2K replay results.
+## Run locally
 
-## O que já funciona
-
-- chat single-agent e multiagente com streaming;
-- flows versionados com agente root e arestas de delegação dirigidas;
-- acompanhamento em tempo real e cancelamento da execução;
-- painel de rastreabilidade por resposta, com agentes, delegações, memória,
-  tools, resultados intermediários e duração;
-- memória episódica, longa e de projeto;
-- resources locais e tools com aprovação explícita;
-- autenticação interna por CSV;
-- profiling opcional por conversa;
-- frontend acessível pela rede privada, mantendo Django e a LLM em localhost.
-
-## Arquitetura
-
-```text
-Navegador :4200
-    │
-    ▼
-Angular ──proxy /api──► Django :8000 ──► SQLite
-                            │
-                            ├──► worker persistente de agentes
-                            ├──► memória/resources/tools locais
-                            └──► API OpenAI-compatible
-                                      └──► Local gateway :1235
-                                             ├──► Windows PyTorch :1237
-                                             │      ├──► model registry / precision variants
-                                             │      ├──► graph-aware residency / prefetch
-                                             │      └──► shared weight, KV and staging budgets
-                                             ├──► WSL2 vLLM :1238
-                                             │      └──► native batching, kernels and KV cache
-                                             └──► WSL2 TensorRT-LLM :1239
-                                                    └──► optimized PyTorch executor (3B BF16 validated)
-```
-
-O frontend nunca chama a LLM diretamente. O backend aceita apenas
-`127.0.0.1`, `localhost` ou `::1` em `LOCAL_LLM_BASE_URL`.
-Standalone PyTorch serving can still use port 1235; LM Studio on port 1234
-remains optional. Backend-qualified model IDs select the configured gateway
-route. Native engines own their batching and KV internals; the application
-worker/orchestration architecture is unchanged. GPU engines were benchmarked
-separately; the diagram does not imply simultaneous residency of all engines.
-
-## Requisitos
-
-No Windows, instale:
-
-- Git;
-- Python 3.11 ou superior;
-- Node.js 22 LTS ou 24, com npm;
-- Um servidor de inferência local. Use PyTorch com uma GPU NVIDIA com BF16
-  nativo, ou use LM Studio/Bionic com um modelo de chat local.
-
-Confira a instalação:
-
-```powershell
-git --version
-py --version
-node --version
-npm --version
-```
-
-## 1. Clonar o repositório
+The Windows launcher needs Git, Python 3.11 for inference, Python 3.11+ for Django,
+Node.js 22 or 24, and an NVIDIA driver compatible with the pinned PyTorch CUDA build.
+Use separate environments for the application and inference dependencies.
 
 ```powershell
 git clone https://github.com/GustavoPessarelo/local-multi-agent-llm.git
 cd local-multi-agent-llm
-```
-
-## 2. Criar o ambiente Python
-
-Python 3.11 é a opção conservadora. Se ele estiver instalado:
-
-```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r backend\requirements.txt
-```
-
-Também é possível usar uma versão mais nova:
-
-```powershell
-py -3.14 -m venv .venv314
-.\.venv314\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r backend\requirements.txt
-```
-
-O launcher procura primeiro `.venv314` e depois `.venv`. Se o PowerShell
-bloquear a ativação, libere scripts apenas para a sessão atual:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
-
-## 3. Instalar o frontend
-
-O `package-lock.json` já fixa as versões usadas pelo projeto:
-
-```powershell
-cd frontend
-npm ci
-cd ..
-```
-
-Use `npm install` somente quando estiver alterando dependências. Avisos de
-`funding` não impedem o projeto de funcionar. Antes de aplicar correções
-automáticas de auditoria com `--force`, confira se elas trocam versões major.
-
-## 4. Iniciar a inferência local
-
-### PyTorch GPU baseline
-
-Use Python 3.11 em um ambiente separado do Django. O serviço carrega
-Qwen2.5-3B-Instruct em BF16 na primeira GPU CUDA, com atenção SDPA e cache KV
-por requisição. A primeira execução baixa cerca de 6,2 GB do checkpoint fixado.
-
-```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
 py -3.11 -m venv .venv-inference
-.\.venv-inference\Scripts\python.exe -m pip install -r inference\requirements.txt
-.\.venv-inference\Scripts\python.exe -m inference.server
-```
-
-Use `--checkpoint-dir` se já tiver os arquivos da revisão fixada. O servidor
-escuta em `127.0.0.1:1235`. Em `.env`, configure o Django e reinicie o worker
-e o servidor Django para aplicá-la.
-
-```dotenv
-LOCAL_LLM_BASE_URL=http://127.0.0.1:1235/v1
-LOCAL_LLM_DEFAULT_MODEL=Qwen/Qwen2.5-3B-Instruct
-```
-
-`--gpu-budget-mib` configura o limite do alocador CUDA. O padrão usa até 10 GiB
-e deixa pelo menos 512 MiB da memória livre inicial fora desse limite.
-`--context-limit` limita a soma de entrada e saída a 4.096 tokens por padrão.
-Solicitações de JSON usam instruções no prompt. A busca usa correspondência
-lexical quando o endpoint de embeddings não estiver disponível.
-
-O serviço salva contagens reais de tokens, tempos de prefill, decode, TTFT e
-TPOT e picos de memória em `data/inference/metrics.jsonl`. Ative o profiling
-da conversa para incluir as métricas de cada agente no perfil do workflow.
-Use `--metrics` para selecionar outro arquivo JSONL.
-
-```powershell
-# Com o serviço ativo, usando o ambiente do Django
-.\.venv\Scripts\python.exe -m experiments.workflows
-
-# Em execução separada, com o serviço parado para liberar a GPU
-.\.venv-inference\Scripts\python.exe -m experiments.pytorch_baseline --metrics data/inference/replay.jsonl
-```
-
-### CPU and RAM offloading
-
-Run one server on port 1235. Select the checkpoint and memory budgets at startup.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m inference.server --model-size 7b --gpu-budget-mib 8192 --host-budget-mib 16384 --offload-ratio 0.6
-```
-
-Select `Qwen/Qwen2.5-7B-Instruct` in Studio, or set it as
-`LOCAL_LLM_DEFAULT_MODEL` in Django. The API and browser addresses are the
-same as for the 3B model. Use `--checkpoint-dir` to supply the corresponding
-local BF16 safetensors checkpoint.
-
-`--offload-ratio` sets the minimum fraction of decoder layers whose weights
-reside in RAM. Placement includes any selected CPU layers first, then takes
-layers from the end of the decoder until the ratio and GPU budget fit.
-Use `--offload-ratio 0` for budget-driven placement on the 3B checkpoint.
-For example, `--model-size 3b --offload-ratio 0.25 --cpu-layers 32 33 34 35`
-executes four layers on the CPU and streams the remaining RAM-resident layers
-through one GPU staging block. Each layer keeps its request-local KV on its
-execution device. Embeddings, final norm and output head reside on the GPU.
-
-Admission accounts for unique weight payloads, staging space, the KV cache at
-the context limit and workspace headroom. The GPU allocator also enforces
-the configured cap. The host budget covers model-managed memory. Process
-RSS and total system RAM usage are sampled independently. Inspect `/health`
-for the layer map and request JSONL for blocking weight and activation copy
-times and bytes.
-
-For a matched comparison, stop the inference server and run the following
-from the repository root. Use a fresh output directory for each experiment.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.offload --small data/checkpoints/qwen2.5-3b-aa8e725 --large data/checkpoints/qwen2.5-7b-a09a354 --django-python .venv314/Scripts/python.exe --output data/inference/offload-run
-```
-
-The runner compares 3B placement with the GPU baseline and 7B placement with
-Accelerate, then submits the same seeded tasks through the Django worker.
-`--workflow-tasks 33` selects the full Step 1 workflow suite.
-
-### Multi-model execution
-
-Start the registry service with one shared GPU/RAM budget.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m inference.server --registry inference/models.example.json --gpu-budget-mib 8192 --host-budget-mib 32768 --residency-policy lru
-```
-
-The example registers BF16 Qwen2.5 0.5B, 3B and 7B checkpoints with pinned
-revisions. Add a local `source` directory to each entry to use downloaded
-weights. Registry entries accept an ID, checkpoint, revision, precision,
-context limit, generation limit, minimum offload ratio, CPU layer indices
-and an optional per-model GPU budget in bytes. Qwen2 and Llama decoders use
-the same synchronous placement mechanism. Precision is BF16 in this stage.
-
-Select each agent's **Modelo** in the flow inspector and save a version.
-**Modelo da conversa** uses the run's selected model. Existing flow versions
-use that default. The service advertises every registered ID through
-`/v1/models` and accepts it in the existing chat API.
-
-CPU master weights are cached by checkpoint/revision/precision. Aliases
-with identical configurations share them. GPU replicas reuse those weights
-and the Step 2 staging mechanism. A generation holds a residency lease
-until its kernels finish. The shared admission budget includes retained
-weights, each GPU placement's staging/KV/workspace reserve, CPU request
-workspace and loading headroom. Process RSS includes additional runtime
-memory and is sampled separately.
-
-`on-demand` retains the current model on the GPU and releases other GPU
-replicas on a switch. `lru` evicts the least recently used idle model.
-`lfu` evicts the least frequently used model, breaking ties by recency.
-`cost` retains models according to request count times bytes required to
-restore their weights. Host cache eviction follows the selected policy
-with recency for `on-demand`. CPU weights stay cached while RAM permits.
-
-Registry request metrics include switch latency, GPU/host hits and misses,
-disk loads, evictions, measured placement H2D bytes and blocking copy time,
-plus per-token offload transfers and memory samples. Per-agent metrics are
-also included in the existing Django profiling output.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.residency --registry data/inference/multi-models.json --output data/inference/residency-run
-```
-
-Supply the same local registry for every policy. The runner warms each
-model, starts the measured access sequence with an empty GPU cache and
-warm CPU weights, and runs each policy in its own process. It verifies
-identical outputs and token counts across policies. It then compares
-the frozen 3B single-model backend with static 3B routing and 7B
-specialists through isolated Django submission and worker execution.
-A third workflow configuration uses the 0.5B router, 3B code/writing agents
-and 7B math/data agents.
-Use `--workflow-tasks 33` for all available workflow fixtures.
-
-### CUDA transfer optimization
-
-The optimized path uses the same BF16 checkpoints, CPU execution placements,
-model IDs and residency policies. Enable it in the inference process:
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m inference.server --registry data/inference/multi-models.json --gpu-budget-mib 8192 --host-budget-mib 32768 --residency-policy lru --transfer-mode packed --pinned-budget-mib 12288 --prefetch-depth 1
-```
-
-The browser remains at `http://localhost:4200`; Django uses the existing
-`http://127.0.0.1:1235/v1` endpoint. No frontend configuration change is needed.
-
-| Setting | Behavior |
-|---|---|
-| `--transfer-mode sync` | Original pageable, blocking offload. This remains the default. |
-| `pinned` | Reusable pinned weights with blocking layer copies. Model activation batches copies and waits for readiness. |
-| `async` | Nonblocking copies on a dedicated transfer stream, with one staging slot. |
-| `double` | Event dependencies and alternating slots for layer lookahead. |
-| `packed` | Double buffering plus contiguous layer packing and reusable GPU staging allocations across evictions. |
-| `adaptive` | Packed transfers with lookahead bounded by measured copy/compute latency and request memory capacity. |
-| `--pinned-budget-mib` | Fixed host pool size, including two reusable transfer chunks. Default: 12288. |
-| `--transfer-chunk-mib` | Each fallback host staging chunk. Default: 64. |
-| `--prefetch-depth` | Maximum number of layers ahead. Default: 1; zero uses one slot. |
-| `--pin-scope offload` | Prefer pinning CPU weights executed on the GPU. Default. |
-| `--pin-scope model` | Pin a whole CPU master model when the pool can hold it, otherwise use offload scope. This also accelerates model switching. |
-| `--measure-transfers` | Include per-step event timings. Also instruments the synchronous control. |
-
-The pool uses power-of-two backing blocks so PyTorch's host allocator does not
-round a 12 GiB allocation up to 16 GiB. It is allocated at service startup.
-Checkpoint loading fills its weight
-views directly. Requests do not allocate or pin host storage. Pageable
-fallbacks use the two fixed host chunks. Packed staging retains tensor shapes,
-strides, storage offsets and tied parameter identities. CPU weights remain
-immutable until their model lease ends. Copy-ready and compute-done events
-protect staging slots; model readiness and exceptional cleanup wait only for
-the relevant events/streams. Optimized layer execution uses no device-wide
-synchronization. Token selection retains its existing required completion wait.
-
-Placement keeps the original weight map. Buffer admission includes resident
-weights, the request's KV/workspace estimate and all staging slots, within the
-per-model and shared GPU caps. Longer requests reduce lookahead before
-execution. The 7B Step 3 placement permits two slots for short replays under its
-5 GiB cap; requesting deeper lookahead does not override that cap. This is
-layer-local prefetching. Agent graph scheduling is configured separately below.
-
-Run cumulative ablations with the exact Step 3 local registry and a fresh
-output directory while the interactive inference server is stopped:
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.cuda_transfers --registry data/inference/multi-models.json --output data/inference/cuda-step4 --workflows --profile
-```
-
-The runner executes all four policies on the same 12-access sequence, compares
-logits and greedy tokens against synchronous offload, runs the same Django
-workflow tasks and exports PyTorch Profiler CUDA timelines. Stages are sync,
-pinned, async, double, packed, adaptive and fixed deeper lookahead. Use
-`--repeats 3` for repeated warm measurements, or select `--stage` and `--policy`.
-`--resume` keeps completed experiments in the selected output directory.
-`--logit-reference` reuses an existing reference directory. Whole-model pinning
-can be compared with `--pin-scope model --pinned-budget-mib 24576` while keeping
-the shared host budget at 32768 MiB.
-
-JSONL distinguishes model-switch bytes/time from per-layer copies. CUDA Events
-measure copy spans, compute-stream waits and layer compute spans after the
-existing token completion, without extra measurement synchronization. A compute
-span includes host launch gaps; actual copy/kernel overlap and H2D intervals
-without kernels come from the separate profiler timeline. Metrics also include
-prefill, TTFT, TPOT, throughput, allocated/reserved VRAM, sampled RAM, pool
-usage, allocation overhead and workflow task success. Timed replays exclude
-profiling, cold disk loading and reference capture. Check PCIe link generation
-and width when interpreting bandwidth on the local hardware.
-
-Check the negotiated PCIe link during sustained pageable and pinned H2D
-traffic without changing device settings:
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.pcie --seconds 15 --output data/inference/pcie-load.jsonl
-```
-
-### Graph-aware inference scheduling
-
-Enable graph residency and speculative preparation with the existing registry:
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m inference.server --registry data/inference/multi-models.json --gpu-budget-mib 8192 --host-budget-mib 32768 --transfer-mode packed --pinned-budget-mib 12288 --prefetch-depth 1 --residency-policy graph-prefetch
-```
-
-`graph` uses predicted next use for GPU and host eviction. `graph-prefetch`
-also prepares local checkpoint weights in a CPU loader thread and transfers
-parts of successor models into spare GPU memory. The existing on-demand,
-LRU, LFU and cost policies remain selectable.
-`capacity` is a control policy: LRU with mandatory eviction of models that
-cannot coexist with the requested placement. Graph policies apply that same
-feasibility rule before ranking optional victims by predicted reuse cost.
-
-Django sends bounded reachable successors, their assigned models, parent
-agents, distances and the flow version through the existing local metadata
-headers. The inference scheduler aggregates probabilities by canonical
-checkpoint/revision/precision, including aliases. Transition counts are learned
-from completed routing decisions and actual successor requests, independently
-for each graph version. Explicit probability hints are revisable priors.
-Cycles and repeated model use are bounded during prediction.
-
-A complete, valid first-line `DELEGATE` target selects the successor early,
-before the current agent finishes its task text. Partial IDs and unreachable
-targets cannot trigger early routing. Stop-filtered output is checked again at
-completion. Internal observation also works for nonstreamed chat requests.
-
-Prefetch uses measured transfer bandwidth, estimated remaining execution time,
-CPU staging cost, successor probability and explicit memory reservations.
-Copies share the bounded pinned host pool, use a separate CUDA stream and carry
-readiness events into model activation. An incompletely copied tensor is filled
-from its submitted offset on demand. Aliased weights transfer once. All weight
-copies disable autograd, including copies through reused host buffers.
-
-Speculation never evicts the active model. It uses spare capacity and releases
-idle staging allocations when needed. GPU speculation is suppressed during
-per-layer offloading and after observed token slowdown. CPU preparation avoids
-network downloads and speculative host-cache eviction. Wrong routes, final
-responses, cancellation, allocation failure and expiry release speculative GPU
-ownership only after the corresponding DMA completes. CPU loading reservations
-remain charged until loading or cancellation finishes.
-
-| Setting | Default |
-|---|---:|
-| `--graph-prefetch-budget-mib` | 1024; zero permits CPU preparation only |
-| `--graph-prefetch-chunk-mib` | 64 |
-| `--graph-min-probability` | 0.6 |
-| `--graph-max-copy-ms` | 12 |
-| `--graph-prefetch-ttl` | 30 seconds |
-
-The existing request/profile metrics include predictions, early-route token,
-demand versus speculative H2D bytes, prefetch credits, useful/wasted bytes,
-event-measured exposed prefetch wait, CPU staging time, cleanup wait and skipped
-opportunities. `/health` includes current speculative reservations and cumulative
-scheduler counters. The memory manager also accounts for persistent KV blocks,
-request buffers and precision variants in joint admission.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.graph_scheduling --registry data/inference/multi-models.json --output data/inference/graph-run --reference data/inference/cuda-step4/validated/logit-reference --repeats 2 --workflows
-```
-
-This compares deterministic chains, branching, repeated models and incorrect
-predictions under the same BF16 configuration, 8 GiB GPU and 32 GiB host budget.
-Branch development labels are separate from evaluation requests. CPU caches
-are warmed and GPU residency starts empty for controlled replays. Workflows
-use the same Django tasks and model assignments for every online policy.
-`--resume` preserves completed measurements. The offline oracle solves the
-small controlled trace's variable-size residency problem exactly. Its minimum
-required H2D volume is a reference lower bound on transfer cost, rather than a
-prediction of achievable latency. It is available only in the experiment runner.
-
-### Selective weight quantization
-
-Install the optional kernels into the inference environment without replacing
-PyTorch or CUDA:
-
-```powershell
+.\.venv-inference\Scripts\python.exe -m pip install -r inference/requirements.txt
 .\.venv-inference\Scripts\python.exe -m pip install -r inference/requirements-quantization.txt
-```
-
-Registry models accept `precision` (`bfloat16`, `int8`, `int4`, `nf4`, or
-`mixed`) and an explicit `quantization` object. For example, add this to a model
-row while retaining its original checkpoint, revision and source:
-
-```json
-{
-  "precision": "mixed",
-  "quantization": {
-    "method": "torchao",
-    "bits": "int4",
-    "group_size": 128,
-    "overrides": [
-      ["model.layers.0.*", "bf16"],
-      ["model.layers.*.self_attn.q_proj", "int8"]
-    ]
-  }
-}
-```
-
-Patterns target decoder linear modules or `lm_head`; later patterns win.
-Embeddings and normalization stay BF16. A tied output head retains its shared
-BF16 embedding weights. CPU-executed layers retain BF16. Activations and KV
-caches remain BF16 for all variants. TorchAO INT4 uses PyTorch's packed
-tinygemm CUDA kernel. INT8 uses TorchAO symmetric per-row weights and its eager
-W8A16 algorithm: temporary BF16 matrix expansion and GEMM. It saves resident
-weight bytes but is not a fused INT8 GEMM. `method: bitsandbytes`, `bits: nf4`
-uses packed NF4 and bitsandbytes execution. NF4 selective rules may retain BF16
-or use the TorchAO W8A16 representation for particular modules. bitsandbytes
-LLM.int8 is excluded because it quantizes activations. Group sizes are 32/64/128/256;
-INT8 is per-row irrespective of this INT4/NF4 group setting.
-
-The placement budget bounds the selected weight/staging plan. Larger SDPA math
-prefill workspaces lease additional shared GPU capacity and can evict idle models
-or KV blocks; their bytes are exposed in request residency metrics. This does
-not increase the shared GPU budget. Large batched NF4 output heads use bounded
-fused GEMV calls instead of expanding a full BF16 vocabulary matrix.
-
-For a single model, use `--weight-precision int4 --quantization-method torchao
---quantization-group-size 128`. `--precision-overrides file.json` accepts an
-ordered JSON pattern/precision object. Explicit registry settings take
-precedence over these single-model flags.
-
-Variants are constructed once in bounded CUDA row tiles from the original
-checkpoint or an available BF16 CPU master. Derived safe tensor shards are
-cached under `data/quantized`; subsequent switches reuse packed CPU/GPU
-weights. Construction is excluded from warm replay timing and measured
-separately. Packed weights, scales, padding and eager dequantization workspace
-are charged to placement. Existing byte-copy streams, pools and speculative
-prefetch support mixed dtypes. Model and KV identities include the complete
-precision configuration, method, group size, format and kernel package version.
-
-An optional top-level registry `adaptive` object adds aliases selectable in the
-existing per-agent model field:
-
-```json
-{
-  "adaptive": {
-    "specialist-auto": {
-      "fallback": "specialist-bf16",
-      "quality_floor": 0.95,
-      "variants": [
-        {"model": "specialist-int4", "calibrated": true,
-         "quality": 0.97, "roles": {"triage": 1.0},
-         "latency_ms": 300, "prefill_ms": 40,
-         "decode_ms": 260, "prompt_tokens": 128}
-      ]
-    }
-  }
-}
-```
-
-These numbers illustrate the schema; supply measured calibration values.
-Set the optional agent role in the existing graph inspector to match a calibrated
-role key; otherwise selection uses the agent ID. Selection happens at request boundaries using calibrated role quality,
-execution latency, current residency, transfer bandwidth and joint weight/KV
-pressure. Uncalibrated or below-floor candidates are excluded. The fallback
-must share the checkpoint, revision and context semantics with every variant.
-Graph successor predictions use the selected precision variant. The policy
-does not quantize weights inside the generation loop.
-
-Reproduce module calibration, paired numerical/functional evaluation, the
-existing access replay, prefix reuse and Django workflows with:
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase calibrate --models 1
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase calibrate --models 2
-# Separate processes retain the same budgets and release allocator host caches.
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes bf16 --workflows
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes int8 --workflows
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes int4 --workflows
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase benchmark --modes mixed --workflows
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase adaptive --workflows
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase coexist --modes mixed
-.\.venv-inference\Scripts\python.exe -m experiments.quantization --phase kernels
-```
-
-Calibration and held-out tasks are disjoint. Module activation errors guide a
-configurable memory/error constrained greedy selection; the summed error is a
-proxy, not a functional quality guarantee. Whole-model logit KL, perplexity,
-strict routing/final-answer validators and restricted Python function tests
-measure the resulting variants. Small evaluation sets cannot establish a
-2-percentage-point non-inferiority claim. Raw traces and measurements stay in
-`data/inference/quant-step7`.
-
-### Persistent KV cache
-
-Enable prefix caching in the registry service with `--kv-cache`. The public
-OpenAI-compatible request body is unchanged. Token prefixes can be reused across
-sessions only when checkpoint, revision, BF16 precision, attention configuration,
-execution devices and zero-based positional semantics agree. Full causal Qwen2
-and Llama attention are supported; sliding-window and dynamic RoPE variants
-fall back to the existing request-local cache.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m inference.server --registry data/inference/multi-models-live.json --gpu-budget-mib 8192 --host-budget-mib 32768 --transfer-mode packed --pinned-budget-mib 12288 --prefetch-depth 1 --residency-policy graph-prefetch --kv-cache --kv-residency auto --kv-policy cost
-```
-
-Retained blocks are immutable and share compatible full token-prefix blocks.
-Every generation uses a private writable cache. Partial matches restore exactly
-the matching tokens; an exact prompt match re-evaluates its final token to obtain
-fresh next-token logits. Successfully completed requests retain only tokens
-actually consumed by the model, excluding the last generated token. Cancelled
-and failed requests do not publish their partial states.
-
-The pooled backend uses contiguous per-layer request buffers rounded to token
-blocks, eliminating the growing `torch.cat` allocation on each decode step.
-Retained blocks are gathered into these buffers for SDPA. This does not require
-a paged attention kernel. Ragged retained tail blocks have exact payload sizes;
-active buffer padding and free pool storage are measured separately.
-
-CPU snapshots borrow leases from the existing bounded pinned pool. KV copies
-use a dedicated CUDA stream with producer/readiness events. Pending buffers
-remain owned until DMA completes; restoration waits only on the required copy
-events. No device-wide synchronization is added for metrics. Retained GPU KV
-and idle pooled buffers reduce the memory available to weights and graph
-prefetch. Joint admission accounts for active KV, execution workspace and weight
-staging, and compares idle weight restoration cost with KV demotion/recomputation.
-Idle models release their request workspace reservation. Reusable KV buffers
-are credited against the next active KV reservation, avoiding a second charge
-for the same storage. Demoted GPU buffers stay charged until DMA completes.
-CPU cache capacity is included in the shared host budget through pinned leases.
-Synchronous weight configurations can use a dedicated bounded KV pinned pool.
-
-| Setting | Default |
-|---|---:|
-| `--kv-gpu-budget-mib` | 512 |
-| `--kv-host-budget-mib` | 1024 |
-| `--kv-residency` | `auto`; alternatives `gpu`, `cpu` |
-| `--kv-policy` | `cost`; alternative `lru` |
-| `--kv-block-tokens` | 128 |
-| `--kv-min-prefix-tokens` | 64; smaller matches are recomputed |
-| `--kv-pack-restores` | gather CPU-heavy prefixes through reusable pinned chunks |
-| `--kv-max-entries` | 128 |
-| `--kv-pool-budget-mib` | 256 |
-| `--kv-no-pooling` | use DynamicCache for writable request state |
-| `--kv-no-joint` | prioritize KV demotion over optional weight eviction |
-| `--attention-kernel` | `auto`; `cudnn` prefers PyTorch's cuDNN SDPA backend |
-
-KV budgets are sublimits of the existing shared memory budgets. Cache admission
-may be declined when retaining a snapshot would exceed them. The cost policy
-compares observed prefill milliseconds per token with event-measured H2D
-bandwidth and restore submission cost. Avoided computation is counted in tokens;
-avoided prefill time is explicitly an estimate. Request/profile metrics and
-`/health` expose KV hits, reused tokens, H2D/D2H volume, event timing, cache
-residency, evictions, buffer allocation/reuse and memory padding.
-
-Prefix reuse changes the shape of BF16 GEMM/attention operations. Numerical
-validation compares fresh-prefill logits and KL divergence with an independent
-native DynamicCache prefix replay; fresh-prefill logits need not be bit-identical.
-Generated tokens and functional task results are checked separately.
-
-```powershell
-.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --repeats 2 --workflows
-.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --pressure
-$env:PYTORCH_ALLOC_CONF = "backend:cudaMallocAsync"
-.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --mode baseline --capacity
-.\.venv-inference\Scripts\python.exe -m experiments.kv_caching --registry data/inference/multi-models.json --output data/inference/kv-run --mode joint --capacity
-```
-
-The runner retains numerical references, matched 2K registry replays, shared
-prefixes, branching, multi-turn and alternating-model workloads. Separate
-capacity runs probe 2K/8K/16K/32K contexts with explicit admission failures;
-these runs allow a 2 GiB host KV sublimit within the same 32 GiB shared host cap.
-Long-context placement can differ from the original 2K placement. Completed
-mode markers preserve measurements on subsequent invocations. Ablations reuse
-CPU master weights across modes while resetting GPU residency and scheduler
-history, avoiding repeated checkpoint reads between experiments.
-The separate pressure trace uses early-distinct session prefixes, four retained
-entries, a 128 MiB GPU / 256 MiB CPU KV sublimit and alternating 3B/7B requests.
-Capacity probes prefer cuDNN SDPA and record that setting separately: this
-Windows build has no Flash Attention, and its default full-prompt GQA dispatch
-uses quadratic-memory attention. The original matched runs retain `auto`.
-Kernel preference participates in cache identity. The cuDNN preference uses
-standard PyTorch kernels with efficient/math fallbacks, without custom kernels.
-Long-context runs also use PyTorch's supported `cudaMallocAsync` allocator to
-avoid the measured large-allocation fragmentation of the native allocator.
-The per-process CUDA allocation limit remains enforced. Expandable native
-segments are unavailable in this Windows build. Allocator choice is recorded
-with each request. Use the same allocator for paired capacity comparisons.
-Django also supplies conversation IDs for cache ownership metrics. `/health`
-lists per-prefix model, session and logical byte counts; shared physical blocks
-are counted once in the global residency totals.
-For a separate packing ablation, run joint capacity probes with
-`--kv-pack-restores` in a fresh output directory. CPU-heavy layers gather into
-the existing pinned staging chunks before one H2D copy; GPU-resident portions
-are overlaid with D2D copies. Extra wire bytes from padding/overlays are recorded.
-Layers larger than a staging chunk and primarily GPU-resident layers retain the
-block restore path. Stage readiness events protect shared weight/KV transfers.
-
-### LM Studio ou Bionic
-
-Baixe o instalador na [página oficial do LM Studio](https://lmstudio.ai/download).
-Bionic é um aplicativo separado, feito para fluxos agentic, mas utiliza o mesmo
-runtime local. Para este projeto, o que importa é habilitar sua API local
-OpenAI-compatible.
-
-#### LM Studio
-
-1. Abra o LM Studio.
-2. Vá em **Discover** e baixe um modelo que caiba na RAM/VRAM disponível. Uma
-   quantização de 4 bits costuma ser um bom ponto de partida.
-3. Carregue o modelo em **Chat** ou **Developer**.
-4. Abra **Developer** e ative **Start server**.
-5. Confira a porta exibida. O padrão é `1234`.
-
-O servidor também pode ser iniciado pela CLI:
-
-```powershell
-lms server start --port 1234
-```
-
-Consulte a documentação oficial de
-[servidor local](https://lmstudio.ai/docs/developer/core/server) e dos
-[endpoints OpenAI-compatible](https://lmstudio.ai/docs/developer/openai-compat).
-
-#### LM Studio Bionic
-
-1. Abra **Settings → Local Models → Explore**.
-2. Baixe um modelo local e confirme que ele aparece em **Library**.
-3. Abra **Settings → Local Model API**.
-4. Ative o servidor de API local.
-5. Copie o endereço e a porta mostrados, normalmente
-   `http://127.0.0.1:1234`.
-
-Veja o guia oficial para
-[baixar modelos no Bionic](https://lmstudio.ai/docs/bionic/models/download-local-models).
-Não selecione um modelo cloud se o objetivo for manter toda a inferência local.
-
-#### Testar a API local
-
-Com o servidor ativo, execute:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:1234/v1/models
-```
-
-A resposta precisa conter `data` e pelo menos um identificador de modelo. Para
-testar uma geração, substitua o valor de `model` por um ID retornado acima:
-
-```powershell
-$body = @{
-  model = "google/gemma-3-4b"
-  messages = @(@{ role = "user"; content = "Responda apenas: API local OK" })
-  stream = $false
-} | ConvertTo-Json -Depth 5
-
-Invoke-RestMethod `
-  -Uri http://127.0.0.1:1234/v1/chat/completions `
-  -Method Post `
-  -ContentType "application/json" `
-  -Body $body
-```
-
-## 5. Configurar o `.env`
-
-Crie a configuração local:
-
-```powershell
+Push-Location frontend
+npm ci
+Pop-Location
 Copy-Item .env.example .env
+New-Item -ItemType Directory -Force data/inference | Out-Null
+Copy-Item inference/models.live.example.json data/inference/multi-models-live.json
+.\scripts\dev.ps1 -Backend pytorch
 ```
 
-Exemplo:
+Open [localhost:4200](http://127.0.0.1:4200). On first launch, read the generated
+admin password in `data/auth/users.csv`. The launcher starts the gateway, inference
+service, Django, worker and Angular. It accepts `.venv314` instead of `.venv` for
+Django if that environment exists.
 
-```dotenv
-LOCAL_LLM_BASE_URL=http://127.0.0.1:1234/v1
-LOCAL_LLM_DEFAULT_MODEL=google/gemma-3-4b
-LOCAL_EMBEDDING_BASE_URL=
-LOCAL_EMBEDDING_MODEL=text-embedding-nomic-embed-text-v1.5
-LAN_ACCESS=false
-DJANGO_SECRET_KEY=troque-esta-chave
-DJANGO_DEBUG=true
-```
-
-- `LOCAL_LLM_BASE_URL`: use a porta exibida no LM Studio/Bionic e mantenha
-  `/v1` no final;
-- `LOCAL_LLM_DEFAULT_MODEL`: ID exato retornado por `/v1/models`;
-- `LOCAL_EMBEDDING_BASE_URL`: endpoint local de embeddings com `/v1`. Use
-  `http://127.0.0.1:1234/v1` para manter embeddings no LM Studio quando o chat
-  usar PyTorch. Vazio usa `LOCAL_LLM_BASE_URL`;
-- `LOCAL_EMBEDDING_MODEL`: modelo local de embeddings; se não estiver
-  carregado, a busca usa fallback lexical;
-- `LAN_ACCESS=true`: expõe somente o Angular na rede privada pela porta 4200;
-- `.env`, banco, modelos, uploads, logs e credenciais não entram no Git.
-
-## 6. Preparar o banco e os exemplos
-
-O launcher aplica migrações automaticamente, mas a preparação manual é útil
-para validar a instalação:
+Copy configuration examples only during initial setup. The live registry pins
+0.5B/3B BF16 and 7B NF4 model revisions. It downloads missing checkpoints to the
+local Hugging Face cache; set an entry's `source` to use an existing checkpoint
+directory. The managed PyTorch defaults are an 8 GiB GPU budget and 32 GiB host
+budget. Per-model context limits are in `inference/context-limits.json`.
 
 ```powershell
-python backend\manage.py migrate
-python backend\manage.py seed_demo_flow
+.\scripts\stop.ps1
+# Also release WSL memory by shutting down all WSL distributions:
+.\scripts\stop.ps1 -ShutdownWsl
 ```
 
-O comando cria o projeto **Exemplo multiagente** com quatro flows, incluindo
-**Triagem inteligente — Roteamento não linear**. Nele, o agente **Triagem**
-decide entre as rotas **Código**, **Dados** e **Comunicação**; somente o
-especialista escolhido é executado e, em seguida, a resposta passa pelo
-**Revisor final**. A decisão e a rota escolhida aparecem em
-**Rastreabilidade**.
+To change backends, stop the application and launch with `-Backend vllm` or
+`-Backend trtllm`. Omitting the argument opens an interactive selector. Native
+engines require their own WSL environments; see [backend setup](docs/inference.md#native-backends).
 
-1. **Planejar, redigir e revisar** — Planejador → Redator → Revisor;
-2. **Laboratório de código** — Arquiteto → Desenvolvedor → QA;
-3. **Conselho crítico** — Analista → Crítico → Sintetizador.
+## Agent workflows and tools
 
-Ele pode ser executado novamente sem duplicar flows. Quando um exemplo muda,
-uma nova versão do flow é criada.
+Create or import a playbook, select its root and models, connect permitted
+delegations, assign tools and save a version. Select that playbook in chat. The
+execution tree shows child invocations, tool arguments/results, errors and returns
+to callers. Runs support streaming, cancellation and conversation history.
 
-## 7. Iniciar a aplicação
+The calculator handles arithmetic, percentages, powers and common math functions
+through a bounded expression parser. Python execution requires approval by default.
+It returns stdout, stderr, errors and the value assigned to `result`.
 
-Deixe o modelo carregado e a API local ativa. Na raiz do repositório:
+Python tools require Linux/WSL x86_64, system Python, Bubblewrap 0.9+ and
+`libseccomp2` (`sudo apt install bubblewrap libseccomp2 python3`). The sandbox has
+private temporary storage, no host project mounts, denied network and process
+creation, a 256 MiB address-space limit, bounded output and a 1–30 second timeout.
+Execution is refused if isolation is unavailable.
+
+This is a local development application using CSV credentials and Django's
+development server. Keep `.env`, `data/`, `.logs/`, checkpoints and environments
+out of Git. Model weights are obtained separately under their own licenses.
+
+## Development
 
 ```powershell
-.\scripts\dev.ps1
-```
-
-O script aplica as migrações, cria/atualiza os flows de demonstração e inicia:
-
-- Angular: `http://127.0.0.1:4200`;
-- Django: `http://127.0.0.1:8000`;
-- worker persistente de agentes.
-
-Abra somente:
-
-```text
-http://localhost:4200
-```
-
-Credencial criada automaticamente na primeira execução:
-
-```text
-Usuário: admin
-Senha: localagent2026
-```
-
-As credenciais ficam em `data/auth/users.csv`, nas colunas `usuario,senha`.
-Essa autenticação é adequada apenas para uso interno/local e não armazena
-senhas com hash.
-
-Para encerrar processos iniciados no terminal, pressione `Ctrl+C`. Como o
-launcher abre alguns processos em segundo plano no Windows, se uma porta ficar
-ocupada confira o PID:
-
-```powershell
-netstat -ano | findstr :4200
-netstat -ano | findstr :8000
-```
-
-Encerre somente o PID identificado para este projeto:
-
-```powershell
-Stop-Process -Id 12345
-```
-
-## Como testar os exemplos
-
-1. Entre no sistema.
-2. Selecione **Exemplo multiagente**.
-3. Abra uma das conversas de teste.
-4. No seletor superior, troque **Agente único** pelo flow correspondente.
-5. Envie uma tarefa.
-6. Acompanhe os agentes na timeline.
-7. Depois da resposta, clique em **Rastreabilidade** para inspecionar entradas,
-   memória, decisões, delegações, resultados e duração.
-
-Sugestões:
-
-```text
-Laboratório de código:
-Crie uma função Python que agrupe vendas por categoria e valide entradas vazias.
-
-Conselho crítico:
-Compare SQLite e PostgreSQL para um produto local-first com sincronização futura.
-```
-
-## Como criar flows funcionais
-
-### Modelo mental
-
-- cada caixa é um agente com nome e `system prompt`;
-- exatamente um agente precisa ser o **root**;
-- uma aresta `A → B` significa que A pode invocar B;
-- a execução começa no root e termina quando um agente produz `FINAL`;
-- o grafo não pode possuir ciclos;
-- o runtime limita a execução a oito delegações e duas visitas por agente.
-
-### Passo a passo no canvas
-
-1. Abra **Flows** e clique em **Em branco**.
-2. Adicione os agentes.
-3. Selecione cada agente e escreva apenas seu system prompt.
-4. Selecione o primeiro agente e clique em **Definir como root**.
-5. Para criar uma aresta, clique no botão `+` do agente de origem e depois no
-   card do agente de destino.
-6. Confira a seta e a lista de delegações no inspetor.
-7. Clique em **Salvar versão**.
-8. Volte ao Chat e selecione o flow no topo antes de enviar a mensagem.
-
-### Prompts que delegam com confiabilidade
-
-Modelos pequenos obedecem melhor a instruções explícitas. Para um agente que
-deve sempre chamar `reviewer`, use:
-
-```text
-Analise e produza um rascunho. Não entregue a resposta final.
-Delegue obrigatoriamente ao Revisor.
-Na primeira linha escreva exatamente: DELEGATE reviewer
-Na segunda linha comece com TASK: e inclua todo o material para revisão.
-```
-
-Para o último agente:
-
-```text
-Revise o material recebido e entregue a resposta ao usuário.
-Na primeira linha escreva exatamente: FINAL
-Nas linhas seguintes escreva somente a resposta final.
-```
-
-O ID usado depois de `DELEGATE` é o ID interno do nó, não apenas seu nome
-visual. O runtime acrescenta automaticamente ao prompt os IDs permitidos pelas
-arestas. Evite pedir ao mesmo agente para “responder” e “delegar” ao mesmo tempo.
-
-### Checklist de diagnóstico
-
-Se apenas o primeiro agente executar:
-
-- confirme que a aresta foi criada e que o flow foi salvo;
-- confira se o agente root está correto;
-- deixe explícito no prompt que a delegação é obrigatória;
-- abra **Rastreabilidade → Protocolo de roteamento**;
-- verifique se a resposta começou com `DELEGATE <id>`;
-- tente um modelo instruct mais obediente ou uma quantização menos agressiva.
-
-## Tools, resources e memória
-
-Em **Configuração**:
-
-- envie arquivos em **Resources**;
-- habilite as tools que o chat pode solicitar;
-- aprove cada execução antes que a tool acesse o resource;
-- cadastre memória de projeto, longa ou episódica;
-- use a busca local para verificar o conteúdo recuperável.
-
-O profiling é ativado pela caixa **Profiling ativo** no compositor. Os arquivos
-JSON são gravados em `data/profiling/`.
-
-## Acesso pela rede local
-
-Defina `LAN_ACCESS=true` no `.env`, reinicie o launcher e permita TCP/4200 no
-perfil **Privado** do Firewall do Windows. Descubra o IP com `ipconfig` e acesse:
-
-```text
-http://IP-DO-PC:4200
-```
-
-Django e a API da LLM permanecem em loopback. Não encaminhe portas no roteador
-e não exponha esta configuração à internet.
-
-## Testes
-
-```powershell
-python backend\manage.py test core
-
-cd frontend
+.\.venv\Scripts\python.exe backend/manage.py test core.test_compute_tools core.test_agent_loop core.test_playbook_selection
+.\.venv-inference\Scripts\python.exe -m unittest inference.test_structured inference.test_constrained inference.test_catalog
+Push-Location frontend
 npm run build
-cd ..
+Pop-Location
 ```
 
-## Estrutura
+The runtime lives in `inference/`, the application in `backend/` and `frontend/`,
+and experiment runners in `experiments/`. Figures can be regenerated without
+loading models using Matplotlib and NumPy:
 
-### Alternative inference engines (Step 8)
-
-The local gateway (`python -m inference.gateway`) keeps `/v1/models` and
-`/v1/chat/completions`, including streaming, cancellation and usage. Configure
-loopback engine endpoints and public-to-native model IDs in
-`inference/engines.example.json`. The existing conversation and per-agent model
-selectors expose `pytorch/…`, `vllm/…` and `trtllm/…` choices. Original Qwen IDs
-remain PyTorch aliases. Unavailable engines return 503; precision/backend never
-changes silently. `/health` lists engine readiness. Start only one GPU engine
-at a time for comparisons; the gateway does not load models or schedule agents.
-
-Keep the Windows `.venv-inference` unchanged. The successful manual vLLM
-installation uses **Ubuntu 24.04 on WSL2, Python 3.12**, a **user-owned virtual
-environment at `~/venvs/vllm`**, **vLLM 0.35.0** and **PyTorch 2.14.0+cu130**.
-The `python3.12-dev` package is required: it resolves the Triton compilation
-failure caused by a missing `Python.h`. Run package installation and vLLM as
-the regular Linux user; only the system package command needs `sudo`.
-
-```bash
-sudo apt-get update
-sudo apt-get install -y python3.12-venv python3.12-dev libnuma1
-mkdir -p ~/venvs
-python3.12 -m venv ~/venvs/vllm
-source ~/venvs/vllm/bin/activate
-python -m pip install torch==2.14.0+cu130 --index-url https://download.pytorch.org/whl/cu130
-python -m pip install vllm==0.35.0
-vllm download-kernels
-
-# Run from the mounted repository, using the existing local checkpoints.
-cd /mnt/d/Gustavo/Projetos/multiagentes/local-multi-agent-llm
-~/venvs/vllm/bin/python -m inference.native vllm --size 3b
+```powershell
+python experiments/plot_inference.py --snapshot docs/figures/measurements.json
 ```
 
-**Qwen2.5-3B-Instruct BF16 inference succeeded on the RTX 5070** in this
-environment. The saved result is
-`data/inference/step8/vllm-3b-bf16.json`; the original checkpoint was reused.
-The benchmark records eager execution and context 2048. The launcher defaults
-documented below are configuration options, not proof that every option was
-used in the manual benchmark.
-
-**TensorRT-LLM 1.3.0 installation, 3B BF16 execution and benchmarking completed
-successfully** on this RTX 5070. The working setup is **Ubuntu 24.04 WSL2,
-Python 3.12, `~/venvs/trtllm`, CUDA Toolkit 13.4**, with the optimized PyTorch
-executor. The original 3B BF16 checkpoint is reused; no compiled TensorRT
-engine is required for this executor path. `/v1/models` and
-`/v1/chat/completions` were tested on port **1239**. The actual native model ID
-is **`qwen2.5-3b-aa8e725`**, and the gateway maps
-`trtllm/Qwen2.5-3B-Instruct` to that ID.
-
-The following documents the manually established setup; these installation
-commands were not rerun during integration finalization. Provision CUDA Toolkit
-13.4 and the Python 3.12/OpenMPI/NUMA development prerequisites in Ubuntu first,
-then install the pinned engine into its own user-owned environment:
-
-```bash
-python3.12 -m venv ~/venvs/trtllm
-source ~/venvs/trtllm/bin/activate
-export CUDA_HOME=/usr/local/cuda-13.4
-export PATH="$CUDA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-python -m pip install --extra-index-url https://pypi.nvidia.com tensorrt_llm==1.3.0
-
-# Stop the other GPU engine; run from the existing mounted repository:
-cd /mnt/d/Gustavo/Projetos/multiagentes/local-multi-agent-llm
-~/venvs/trtllm/bin/python -m inference.native trtllm --size 3b
-```
-
-The launcher requests `--backend pytorch`, port 1239, context 2048, maximum
-three sequences and one GPU. These are launcher settings, not a claim that
-every launch flag was captured in the manual benchmark metadata. The saved
-result is `data/inference/step8/trtllm-3b-bf16.json`; its configuration records
-BF16, WSL2, TensorRT-LLM 1.3.0, the PyTorch executor and context 2048. Preserve
-the working environment rather than reinstalling it. TRT-LLM 7B, quantized
-checkpoints, compiled TensorRT engine conversion/build/loading, and any new
-CUDA Graphs experiments remain unvalidated and were not attempted here.
-
-The corrected gateway mapping was checked against the already-running native
-server. One actual request to `/v1/chat/completions` using public ID
-`trtllm/Qwen2.5-3B-Instruct` returned **`42`**, that same public response model
-ID, and usage of **35 prompt / 3 completion tokens**. This verifies generation
-through the gateway, not just model discovery.
-
-The separate application smoke reached the existing Angular API proxy and
-Django, advertised the TensorRT-LLM model and accepted the chat, but **ChatRun
-15 remained `queued` for 60 seconds**: the existing worker did not consume it
-within the smoke-test window. The request was cancelled and the temporary
-project removed. Application generation with TensorRT-LLM therefore remains
-unverified; no worker debugging, retry or orchestration change was performed.
-Both outcomes are recorded in
-`data/inference/step8/trtllm-application-check.json` and copied into the committed
-plotting snapshot. Native 3B execution/benchmarking and direct gateway
-generation are completed; this application blocker is explicitly separate.
-
-`inference.native` uses native BF16 execution, context 2048, maximum three
-concurrent sequences and one visible GPU. vLLM uses eager execution and a 0.67
-GPU memory fraction; the 7B BF16 configuration requests 10 GB native CPU weight
-offload. The TensorRT-LLM launcher targets its optimized PyTorch executor,
-with native inflight batching/KV management. Its 7B BF16 weights exceed this
-GPU's memory; successful deployment requires a supported native quantized
-checkpoint/engine or offload configuration. No equivalence to our packed
-Step 7 artifacts is assumed. Pass supported engine-specific flags after `--`
-for native quantization, cache or kernel settings, or use `--checkpoint` for a
-compatible prequantized checkpoint. TensorRT engine directories also require
-the native `--tokenizer` option. Adjust the gateway's native model ID to match
-the engine's `/v1/models` response.
-
-Start our existing server on port 1237 (append `--port 1237` to its usual
-command), then start the gateway on 1235. Django and Angular keep their existing
-addresses. External engine dependencies and caches are isolated in WSL; no
-Windows PyTorch package upgrade is needed.
-
-The small direct comparison is `python -m experiments.engines --backend NAME
---model MODEL --pid SERVER_PID --configuration DESCRIPTION --output FILE`.
-Run it in the server's OS/environment, using `--url` for the selected endpoint.
-It excludes one warmup, measures two serial 32-token requests and three
-concurrent requests, and samples RSS and device VRAM every 20 ms. TTFT and TPOT
-are HTTP text-stream timings with actual completion token counts; buffered
-text prevents exact device token timing. RSS sums the server process tree
-(shared pages may be counted repeatedly); VRAM includes display allocations.
-Warm workload peaks exclude checkpoint loading. Do not compare these values
-with differently scoped device-event or cold-start measurements.
-
-The initial automated installation filled C: and remounted the new WSL virtual
-disk read-only. Relocation to `data/wsl/Ubuntu-24.04` recovered disk space; the
-successful manual vLLM installation above supersedes that earlier incomplete
-attempt. The later manual TensorRT-LLM 3B setup and benchmark also succeeded.
-Gateway choices return an explicit
-unavailable error when their native service is stopped; no engine is silently
-substituted. Windows PyTorch serving remains available.
-
-```text
-backend/             Django, API, worker, memória, tools e persistência
-frontend/            Angular e editor visual de flows
-inference/           serviço local de inferência PyTorch
-experiments/         runners de replay numérico e workflows
-docs/figures/        measured optimization figures, SVG/PNG and derived plotting data
-scripts/dev.ps1      launcher local
-data/                banco auxiliar, uploads, usuários e profiling (ignorado)
-.logs/               locks e logs locais (ignorado)
-.env.example         configuração de referência
-```
-
-## Limitações atuais
-
-- autenticação CSV sem hash, indicada apenas para ambiente interno;
-- um mesmo modelo normalmente atende todos os agentes para economizar VRAM;
-- a qualidade do roteamento depende da capacidade do modelo seguir o protocolo;
-- a trilha mostra decisões operacionais e resultados intermediários, não o
-  raciocínio interno privado do modelo;
-- não há sandbox de sistema operacional para execução arbitrária de código.
+Current work includes adaptive precision evaluation, longer native-backend
+contexts and broader task-quality testing. Native engines own their scheduling
+and caches; they do not share the custom registry's host-weight residency.
+Multi-GPU execution and compiled TensorRT engines are not implemented.

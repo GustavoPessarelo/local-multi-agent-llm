@@ -82,6 +82,7 @@ class ModelEntry:
     quantization_metrics: object = None
     bf16_weight_bytes: int = 0
     host_load_ms: float = 0
+    lifecycle: str = 'unloaded'
 
 
 def victim(entries, policy, tier):
@@ -106,16 +107,17 @@ class RegistryModel:
     def encode(self, messages):
         return self.entry.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
 
-    def generate(self, prompt, options, trace, cancelled, emit=None):
+    def generate(self, prompt, options, trace, cancelled, emit=None, on_status=None):
         if self.registry.precision_policy and self.model_id in self.registry.precision_policy.config:
             with self.registry.lock:
                 selected_at = perf_counter()
                 entry, selection = self.registry.precision_policy.select(self.model_id, prompt, trace)
                 selection["selection_overhead_ms"] = elapsed_ms(selected_at)
                 selection.update(request_id=trace.request_id, run_id=trace.run_id, agent_id=trace.agent_id,
-                                 agent_role=trace.agent_role, session_id=trace.session_id)
+                                 agent_role=trace.agent_role, session_id=trace.session_id,
+                                 invocation_id=trace.invocation_id, parent_invocation_id=trace.parent_invocation_id)
                 record_metrics("precision_decision", selection, self.registry.metrics_path)
-                result = self.registry.generate(entry, prompt, options, trace, cancelled, emit)
+                result = self.registry.generate(entry, prompt, options, trace, cancelled, emit, on_status)
                 if result.metrics.get("residency") is not None:
                     self.registry.precision_policy.record(self.model_id, trace, selection["selected_variant"])
                 result.metrics["precision_selection"] = {**selection,
@@ -124,7 +126,7 @@ class RegistryModel:
                     if selection["variant_changed"] else 0}
                 record_metrics("precision_selection", result.metrics["precision_selection"], self.registry.metrics_path)
                 return result
-        return self.registry.generate(self.entry, prompt, options, trace, cancelled, emit)
+        return self.registry.generate(self.entry, prompt, options, trace, cancelled, emit, on_status)
 
 
 class ModelRegistry:
@@ -159,6 +161,7 @@ class ModelRegistry:
         self.lock = RLock()
         self.entries, self.aliases = {}, {}
         self.clock = 0
+        self.lifecycle_callback = None
         self.counters = {"gpu_hits": 0, "gpu_misses": 0, "host_hits": 0, "host_misses": 0,
                          "gpu_evictions": 0, "host_evictions": 0, "disk_loads": 0}
         self.monitor = PyTorchBackend(specs[0].key, specs[0].source, 4096, 512,
@@ -239,6 +242,35 @@ class ModelRegistry:
     def model_ids(self):
         return list(self.aliases)
 
+    def lifecycle(self, entry, state):
+        entry.lifecycle = state
+        path = Path('.logs/model-lifecycle.json')
+        path.parent.mkdir(exist_ok=True)
+        data = {'models': [{'id': e.spec.id, 'state': e.lifecycle, 'disk_loads': e.disk_loads,
+                           'host_resident': e.host_model is not None, 'gpu_resident': e.backend is not None}
+                          for e in self.entries.values()], 'counters': dict(self.counters)}
+        temporary = path.with_suffix('.tmp')
+        try:
+            temporary.write_text(json.dumps(data), encoding='utf-8')
+            temporary.replace(path)
+        except OSError:
+            # A Windows reader may briefly hold the snapshot open. Lifecycle
+            # telemetry must not turn a successful allocation into a failure.
+            pass
+        if self.lifecycle_callback:
+            self.lifecycle_callback(state, f'{entry.spec.id}: {state.replace("_", " ")} ({entry.spec.precision})', entry.spec.id)
+
+    def preload(self):
+        """Prepare CPU masters once, without activating every model on CUDA."""
+        with self.lock:
+            for entry in self.entries.values():
+                occupied = sum(e.weight_bytes for e in self.entries.values() if self._host_present(e))
+                if occupied + entry.weight_bytes + self._pool_host_overhead() > self.host_budget_bytes:
+                    self.lifecycle(entry, 'unloaded')
+                    continue
+                self._load_host(entry)
+            record_metrics('host_preload', self.capabilities(), self.metrics_path)
+
     def resolve(self, model_id):
         return RegistryModel(self, self.aliases[model_id], model_id)
 
@@ -270,6 +302,7 @@ class ModelRegistry:
                 entry.host_layers.bind(model)
             entry.disk_loads += 1
             self.counters["disk_loads"] += 1
+            self.lifecycle(entry, 'resident_in_ram')
             if self.scheduler:
                 self.scheduler.totals["host_prefetch_completed"] += 1
             return True
@@ -288,6 +321,7 @@ class ModelRegistry:
             return True
         if entry.loading is not None:
             return self._finish_host(entry, wait=not speculative)
+        self.lifecycle(entry, 'loading_from_disk')
         if speculative and entry.spec.quantization is not None and not (variant_directory(
                 entry.spec.source, entry.spec.revision, entry.spec.quantization) / "manifest.json").is_file():
             # Variant construction needs CUDA scratch and must run under normal
@@ -361,6 +395,7 @@ class ModelRegistry:
         entry.host_model = model
         entry.disk_loads += 1
         self.counters["disk_loads"] += 1
+        self.lifecycle(entry, 'resident_in_ram')
         return True
 
     def prepare_host_speculative(self, entry):
@@ -435,6 +470,7 @@ class ModelRegistry:
             torch.cuda.synchronize(self.monitor.device)
         entry.backend = None
         entry.gpu_charge = 0
+        self.lifecycle(entry, 'resident_in_ram' if entry.host_model is not None else 'unloaded')
         gc.collect()
         if self.resources is None or not self.resources.options.packed:
             torch.cuda.empty_cache()
@@ -453,6 +489,7 @@ class ModelRegistry:
             self._finish_host(entry, wait=True)
         self._drop_gpu(entry)
         entry.host_model = None
+        self.lifecycle(entry, 'unloaded')
         if entry.host_layers is not None:
             entry.host_layers.close()
             entry.host_layers = None
@@ -516,7 +553,7 @@ class ModelRegistry:
         started = perf_counter()
         before = dict(self.counters)
         gpu_hit = entry.backend is not None
-        host_hit = self._host_present(entry)
+        host_hit = entry.host_model is not None
         self.counters["gpu_hits" if gpu_hit else "gpu_misses"] += 1
         self.counters["host_hits" if host_hit else "host_misses"] += 1
         if self.policy == "on-demand":
@@ -532,6 +569,17 @@ class ModelRegistry:
         if cancelled.is_set():
             return None
         if entry.backend is None:
+            # A packed weight slab needs contiguous allocator segments. Idle
+            # transfer/KV pools are live allocations, not merely cached bytes.
+            # Release only idle pools here; prepared host masters stay intact.
+            if self.resources:
+                self.resources.device_pool.trim(0)
+            if self.kv_cache:
+                self.kv_cache.collect()
+                self.kv_cache.pool.trim(0, 0, wait=True)
+            torch.cuda.synchronize(self.monitor.device)
+            gc.collect()
+            torch.cuda.empty_cache()
             gpu, options, state, host_required = self._placement(entry, entry.host_model)
             # Retained master weights plus this request's CPU workspace must fit.
             extra = host_required - entry.weight_bytes
@@ -558,6 +606,9 @@ class ModelRegistry:
                                - admitted - self.external_gpu_reserve_bytes)
                 self.resources.device_pool.trim(free_budget, size // 2, slots if self.transfer_options.packed else 0)
                 self.resources.begin_switch()
+            # Eviction can return additional slabs to the allocator.
+            torch.cuda.empty_cache()
+            self.lifecycle(entry, 'transferring_to_gpu')
             copy_started = perf_counter()
             backend = PyTorchBackend(entry.spec.key, entry.spec.source, entry.spec.context_limit,
                                       entry.spec.default_max_tokens, gpu.budget_bytes, self.metrics_path, options)
@@ -597,6 +648,7 @@ class ModelRegistry:
             backend.eos_ids = set(eos if isinstance(eos, list) else [eos])
             entry.backend = backend
             entry.gpu_charge = state.gpu_required_bytes
+            self.lifecycle(entry, 'resident_in_gpu')
             h2d_bytes = backend.offload_state.copies.placement_h2d_bytes
             entry.gpu_restore_bytes = h2d_bytes + prefetched_bytes
             restore_ms = activation_build_ms + (prefetched_bytes / self.scheduler.bandwidth if self.scheduler else 0.)
@@ -620,11 +672,12 @@ class ModelRegistry:
                 "policy": self.policy, "disk_loads_for_model": entry.disk_loads,
                 **{key: self.counters[key] - before[key] for key in self.counters}}
 
-    def generate(self, entry, prompt, options, trace, cancelled, emit):
+    def generate(self, entry, prompt, options, trace, cancelled, emit, on_status=None):
         # Hold a lease through generation and cleanup. Every API caller uses this
         # lock, so an entry's tensors cannot be evicted while a kernel uses them.
         memory = MemorySampler(self.monitor._device_used)
         with self.lock:
+            self.lifecycle_callback = on_status
             switch = None
             result = None
             graph_metrics = None
@@ -650,9 +703,12 @@ class ModelRegistry:
                     ready_started = perf_counter()
                     if self.kv_cache:
                         self.kv_cache.admit_request(entry, prompt, options)
+                    self.lifecycle(entry, 'resident_in_gpu' if entry.backend else 'resident_in_ram' if entry.host_model else 'unloaded')
                     switch = self._activate(entry, cancelled)
                     if switch is None:
                         return GenerationResult("", "cancelled", {"prompt_tokens": len(prompt), "generated_tokens": 0}, [])
+                    if on_status:
+                        on_status('generating', f'Model ready: {entry.spec.id}. Generating answer…')
                     evictions = self.counters["gpu_evictions"]
                     pipeline = entry.backend.offload_state.pipeline
                     state = entry.backend.offload_state
@@ -736,6 +792,19 @@ class ModelRegistry:
                         entry.gpu_charge = state.resident_gpu_bytes + (
                             pipeline.stage_size * len(pipeline.slots) if pipeline else state.staging_bytes)
                 self.active_entry = None
+                self.lifecycle_callback = None
+                if result is None or cancelled.is_set():
+                    # Failed/cancelled invocations own no reusable active GPU
+                    # state. Preserve CPU masters, reclaim their device view.
+                    self._drop_gpu(entry)
+                    self.lifecycle(entry, 'resident_in_ram' if entry.host_model else 'unloaded')
+                    if self.resources:
+                        self.resources.device_pool.trim(0)
+                    if self.kv_cache:
+                        self.kv_cache.collect()
+                        self.kv_cache.pool.trim(0, 0, wait=True)
+                    gc.collect()
+                    torch.cuda.empty_cache()
                 gc.collect()
         result.metrics.update(memory.peaks_dict())
         result.metrics["residency"] = switch
@@ -750,7 +819,8 @@ class ModelRegistry:
         return {"backend": "pytorch-registry", "policy": self.policy, "attention_kernel": self.attention_kernel, "models": [
             {"id": alias, "key": asdict(e.spec.key), "architecture": e.config.model_type, "weight_bytes": e.weight_bytes,
              "bf16_weight_bytes": e.bf16_weight_bytes, "compression_ratio": e.bf16_weight_bytes / e.weight_bytes,
-             "host_resident": e.host_model is not None, "gpu_resident": e.backend is not None}
+             "host_resident": e.host_model is not None, "gpu_resident": e.backend is not None,
+             "lifecycle": e.lifecycle, "disk_loads": e.disk_loads, "context_limit": e.spec.context_limit}
             for alias, e in self.aliases.items()],
             "devices": [asdict(self.monitor.placement.devices[0]), asdict(self.host)],
             "runtime": {"torch": torch.__version__, "cuda": torch.version.cuda,
@@ -770,9 +840,35 @@ class ModelRegistry:
                     **(self.resources.metrics() if self.resources else {}),
                     "host_weight_bytes": sum(e.weight_bytes for e in self.entries.values() if self._host_present(e)),
                     "admitted_gpu_bytes": sum(e.gpu_charge for e in self.entries.values()),
+                    "active_invocations": sum(e.backend.kv_request is not None for e in self.entries.values() if e.backend),
                     **({"kv_cache": {**self.kv_cache.metrics(include_entries=True), "totals": dict(self.kv_cache.totals)}} if self.kv_cache else {}),
                     **({"speculative_gpu_bytes": self.scheduler.allocated_bytes,
                         "graph_scheduler": dict(self.scheduler.totals)} if self.scheduler else {})}
+
+    def release_invocation(self, invocation_id, session_id, status):
+        with self.lock:
+            if self.precision_policy:
+                for key in list(self.precision_policy.previous):
+                    if key[0] == invocation_id:
+                        del self.precision_policy.previous[key]
+            if self.kv_cache:
+                for key, prefix in list(self.kv_cache.entries.items()):
+                    if session_id and prefix.session == session_id:
+                        if status == 'completed':
+                            prefix.session = None  # reusable immutable cache, no invocation owner
+                        else:
+                            self.kv_cache.evict(key)
+                self.kv_cache.collect()
+                self.kv_cache.pool.trim(0, self.kv_options.pool_bytes, wait=True)
+            if status != 'completed':
+                if self.scheduler and self.scheduler.trace and self.scheduler.trace.invocation_id == invocation_id:
+                    self.scheduler.discard('invocation_failed')
+                if self.resources:
+                    self.resources.device_pool.trim(0)
+                torch.cuda.synchronize(self.monitor.device)
+                gc.collect()
+                torch.cuda.empty_cache()
+            return {'released': True, 'invocation_id': invocation_id}
 
     def unload(self):
         with self.lock:
@@ -807,11 +903,13 @@ class ModelRegistry:
 
 
 def registry_from_file(path, gpu_budget_bytes, host_budget_bytes, policy, metrics_path, transfers=None,
-                       scheduler_options=None, oracle=None, kv_options=None, attention_kernel="auto"):
+                       scheduler_options=None, oracle=None, kv_options=None, attention_kernel="auto", context_limits=None):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     specs = []
     for row in data["models"]:
         row = dict(row)
+        if context_limits and row['id'] in context_limits:
+            row['context_limit'] = int(context_limits[row['id']])
         row["cpu_layers"] = tuple(row.get("cpu_layers", []))
         row.setdefault("source", row["checkpoint"])
         specs.append(ModelSpec(**row))

@@ -55,7 +55,7 @@ TEMPLATES = [{
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
-DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3", "OPTIONS": {"timeout": 30}}}
 LANGUAGE_CODE = "pt-br"
 TIME_ZONE = "America/Sao_Paulo"
 USE_I18N = True
@@ -72,4 +72,9 @@ DATA_ROOT = PROJECT_ROOT / "data"
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
 AUTH_CSV_PATH = DATA_ROOT / "auth" / "users.csv"
 PROFILING_ROOT = DATA_ROOT / "profiling"
+WORKER_LOCK_PATH = PROJECT_ROOT / ".logs" / "agent-worker.lock"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+AGENT_MAX_ITERATIONS = int(os.getenv("AGENT_MAX_ITERATIONS", "12"))
+AGENT_MAX_DEPTH = int(os.getenv("AGENT_MAX_DEPTH", "3"))
+AGENT_MAX_LLM_CALLS = int(os.getenv("AGENT_MAX_LLM_CALLS", "32"))
+AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "384"))

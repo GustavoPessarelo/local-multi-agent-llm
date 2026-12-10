@@ -1,0 +1,100 @@
+{
+  "scope": "Bounded saved functional check, not a benchmark distribution",
+  "source_sha256": "758810da3ac466c18c9e527915e63f883c97bb0c52b8cd8ba6c0b3383bb85ae3",
+  "preload": [
+    {
+      "id": "Qwen/Qwen2.5-3B-Instruct",
+      "weight_bytes": 6171877376,
+      "host_resident": true,
+      "gpu_resident": false,
+      "lifecycle": "resident_in_ram",
+      "disk_loads": 1,
+      "context_limit": 4096
+    },
+    {
+      "id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "weight_bytes": 988065536,
+      "host_resident": true,
+      "gpu_resident": false,
+      "lifecycle": "resident_in_ram",
+      "disk_loads": 1,
+      "context_limit": 4096
+    },
+    {
+      "id": "Qwen/Qwen2.5-7B-Instruct",
+      "weight_bytes": 4846763328,
+      "host_resident": true,
+      "gpu_resident": false,
+      "lifecycle": "resident_in_ram",
+      "disk_loads": 1,
+      "context_limit": 4096
+    }
+  ],
+  "switches": [
+    {
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": false,
+      "disk_loads": 0,
+      "model_switch_ms": 909.3829000003097,
+      "host_model_load_ms": 0.0
+    },
+    {
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": false,
+      "disk_loads": 0,
+      "model_switch_ms": 931.8353999997271,
+      "host_model_load_ms": 0.0
+    },
+    {
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": false,
+      "disk_loads": 0,
+      "model_switch_ms": 976.0865999996895,
+      "host_model_load_ms": 0.0
+    },
+    {
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": false,
+      "disk_loads": 0,
+      "model_switch_ms": 934.4195999992735,
+      "host_model_load_ms": 0.0
+    },
+    {
+      "model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": false,
+      "disk_loads": 0,
+      "model_switch_ms": 310.043599999517,
+      "host_model_load_ms": 0.0
+    },
+    {
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": true,
+      "disk_loads": 0,
+      "model_switch_ms": 1.0313000002497574,
+      "host_model_load_ms": 0.0
+    },
+    {
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "answer": "42",
+      "host_cache_hit": true,
+      "gpu_cache_hit": false,
+      "disk_loads": 0,
+      "model_switch_ms": 968.1444000007104,
+      "host_model_load_ms": 0.0
+    }
+  ],
+  "rejected_truncated_call_http_status": 502,
+  "recovered_answer": "42"
+}

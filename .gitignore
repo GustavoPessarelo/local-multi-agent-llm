@@ -27,3 +27,14 @@ npm-debug.log*
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Checkpoints, exported engines and private keys must remain local.
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.engine
+*.plan
+*.pem
+*.key

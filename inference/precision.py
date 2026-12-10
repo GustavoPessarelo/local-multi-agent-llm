@@ -97,13 +97,20 @@ class AdaptivePrecision:
         for hint in trace.successors:
             alias = hint.get("model")
             if alias in self.config:
-                selected = self.choose(alias, 256, hint.get("role") or hint.get("agent_id"), trace.route_protocol)
+                pinned = hint.get("precision_variant")
+                if pinned in {candidate["model"] for candidate in self.config[alias]["variants"]}:
+                    selected = PrecisionChoice(pinned, 0, None, "return_to_pinned_invocation")
+                else:
+                    selected = self.choose(alias, 256, hint.get("role") or hint.get("agent_id"), trace.route_protocol)
                 self.registry.aliases[alias] = self.registry.aliases[selected.model]
 
     def select(self, alias, prompt, trace):
-        choice = self.choose(alias, len(prompt), trace.agent_role or trace.agent_id, trace.route_protocol)
-        key = (trace.session_id or trace.run_id, trace.agent_id, alias)
+        key = (trace.invocation_id or trace.session_id or trace.run_id, trace.agent_id, alias)
         previous = self.previous.get(key)
+        if trace.invocation_id and previous is not None:
+            choice = PrecisionChoice(previous, 0, None, "pinned_for_invocation")
+        else:
+            choice = self.choose(alias, len(prompt), trace.agent_role or trace.agent_id, trace.route_protocol)
         return self.registry.aliases[choice.model], {
             "requested_alias": alias, "selected_variant": choice.model, "previous_variant": previous,
             "variant_changed": previous is not None and previous != choice.model,
@@ -113,6 +120,6 @@ class AdaptivePrecision:
         }
 
     def record(self, alias, trace, model):
-        self.previous[(trace.session_id or trace.run_id, trace.agent_id, alias)] = model
+        self.previous[(trace.invocation_id or trace.session_id or trace.run_id, trace.agent_id, alias)] = model
         if len(self.previous) > 4096:
             self.previous.pop(next(iter(self.previous)))

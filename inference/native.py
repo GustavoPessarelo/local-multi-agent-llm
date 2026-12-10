@@ -27,7 +27,8 @@ def command(args, extra):
     return [str(Path(sys.executable).with_name("trtllm-serve")), str(checkpoint),
         "--backend", "pytorch", "--host", "127.0.0.1", "--port", str(args.port or 1239),
         "--max_seq_len", "2048", "--max_batch_size", "3", "--max_num_tokens", "2048",
-        "--kv_cache_free_gpu_memory_fraction", "0.3", "--tp_size", "1", *extra]
+        "--kv_cache_free_gpu_memory_fraction", "0.3", "--tp_size", "1",
+        "--extra_llm_api_options", "inference/trtllm-guided.yaml", *extra]
 
 
 def main():

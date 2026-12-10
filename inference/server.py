@@ -22,16 +22,17 @@ from .backend import (
     BASELINE_MODEL, BASELINE_REVISION, LARGE_MODEL, LARGE_REVISION,
     CapacityError, GenerationOptions, InferenceBackend, ModelKey, RequestTrace,
 )
-from .scheduling import SchedulerOptions, validate_successors
-from .kv_cache import KVOptions
+from . import structured
 
 
 logger = logging.getLogger("local_inference")
 
 
 class Message(BaseModel):
-    role: Literal["system", "developer", "user", "assistant"]
-    content: str
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str | None = None
+    tool_calls: list[dict] | None = None
+    tool_call_id: str | None = None
 
 
 class StreamOptions(BaseModel):
@@ -51,6 +52,8 @@ class ChatRequest(BaseModel):
     stop: str | list[str] | None = None
     n: Literal[1] = 1
     response_format: dict | None = None
+    tools: list[dict] | None = None
+    tool_choice: str | dict = "auto"
 
 
 def error(message, code, status):
@@ -90,8 +93,19 @@ class ChatStream(StreamingResponse):
             def emit(text):
                 anyio.from_thread.run(self.sender.send, sse(self.chunk({"content": text})))
 
+            def status(state, message, model=None):
+                if self.include_metrics:
+                    anyio.from_thread.run(self.sender.send, sse({"local_status": {
+                        "state": state, "message": message, "model": model or self.chunk()["model"]}}))
+            emit.status = status
+
             try:
                 result = await self.run_chat(emit)
+                if hasattr(result, "assistant_message"):
+                    delta = {k: v for k, v in result.assistant_message.items() if k != "role"}
+                    if "tool_calls" in delta:
+                        delta["tool_calls"] = [{"index": i, **call} for i, call in enumerate(delta["tool_calls"])]
+                    await self.sender.send(sse(self.chunk(delta)))
                 await self.sender.send(sse(self.chunk({}, result.finish_reason)))
                 if self.include_usage or self.include_metrics:
                     payload = self.chunk()
@@ -100,6 +114,9 @@ class ChatStream(StreamingResponse):
                     if self.include_metrics:
                         payload["local_metrics"] = result.metrics
                     await self.sender.send(sse(payload))
+            except structured.StructuredOutputError as exc:
+                await self.sender.send(sse({"error": {"message": str(exc), "code": "invalid_tool_output",
+                    **({"diagnostics": exc.diagnostics} if self.include_metrics and hasattr(exc, "diagnostics") else {})}}))
             except CapacityError as exc:
                 await self.sender.send(sse({"error": {"message": str(exc), "code": "capacity_exceeded"}}))
             except Exception:
@@ -133,8 +150,9 @@ class ChatStream(StreamingResponse):
 
 
 def chat_messages(body):
-    messages = [item.model_dump() for item in body.messages]
+    messages = [item.model_dump(exclude_none=True) for item in body.messages]
     for item in messages:
+        item.setdefault("content", None)
         if item["role"] == "developer":
             item["role"] = "system"
     if not body.response_format or body.response_format.get("type") == "text":
@@ -170,6 +188,8 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
     async def lifespan(app):
         if manage_backend:
             await anyio.to_thread.run_sync(backend.load)
+            if getattr(backend, 'preload_on_start', False):
+                await anyio.to_thread.run_sync(backend.preload)
         try:
             yield
         finally:
@@ -188,15 +208,28 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
     @app.get("/v1/models")
     async def models():
         ids = backend.model_ids() if hasattr(backend, "model_ids") else [backend.model_id]
-        return {"object": "list", "data": [{"id": model_id, "object": "model", "created": 0, "owned_by": "local"}
-                                          for model_id in ids]}
+        data = []
+        for model_id in ids:
+            target = backend.resolve(model_id) if hasattr(backend, "resolve") else backend
+            data.append({"id": model_id, "object": "model", "created": 0, "owned_by": "local",
+                         "context_limit": target.context_limit, "capabilities": {
+                             "tools": True, "tool_format": structured.mode_for(target), "structured_streaming": "buffered"}})
+        return {"object": "list", "data": data}
 
     @app.get("/health")
     async def health():
-        return {"status": "ready", **backend.capabilities(), "memory": await anyio.to_thread.run_sync(backend.memory_stats)}
+        return {"status": "ready", 'service_pid': os.getpid(), **backend.capabilities(), "memory": await anyio.to_thread.run_sync(backend.memory_stats)}
+
+    @app.post('/v1/invocations/release')
+    async def release_invocation(request: Request):
+        body = await request.json()
+        if hasattr(backend, 'release_invocation'):
+            return await anyio.to_thread.run_sync(backend.release_invocation, body['invocation_id'], body.get('session_id'), body.get('status'))
+        return {'released': True, 'scope': 'request resources only'}
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request, body: ChatRequest):
+        from .scheduling import validate_successors
         if hasattr(backend, "resolve"):
             try:
                 target = backend.resolve(body.model)
@@ -216,7 +249,16 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
             stops = (body.stop,) if isinstance(body.stop, str) else tuple(body.stop or ())
             if len(stops) > 4 or any(not stop or len(stop) > 256 for stop in stops):
                 raise ValueError("Provide up to four nonempty stop strings of at most 256 characters.")
-            prompt = await anyio.to_thread.run_sync(target.encode, chat_messages(body))
+            messages = chat_messages(body)
+            structured.validate_request(messages, body.tools or [], body.tool_choice)
+            is_structured = body.tools is not None or any(m.get("tool_calls") or m["role"] == "tool" for m in messages)
+            mode = None
+            if is_structured:
+                if body.response_format:
+                    raise ValueError("Use tools or response_format, not both.")
+                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice, True)
+            else:
+                prompt = await anyio.to_thread.run_sync(target.encode, messages)
             remaining = target.context_limit - len(prompt)
             max_tokens = body.max_completion_tokens or body.max_tokens or min(target.default_max_tokens, remaining)
             if not prompt or not 0 < max_tokens <= remaining:
@@ -226,16 +268,54 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
         trace = RequestTrace(completion_id, request.state.received_at, request.headers.get("x-local-run-id"),
                              request.headers.get("x-local-agent-id"), tuple(successors),
                              request.headers.get("x-local-graph-id"),
-                             request.headers.get("x-local-agent-protocol") == "delegate-v1",
-                             request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"))
-        options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops)
+                             request.headers.get("x-local-agent-protocol") == "delegate-v1" and not is_structured,
+                             request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"),
+                             request.headers.get("x-local-invocation-id"), request.headers.get("x-local-parent-invocation-id"))
+        constraint = None
+        if mode == 'json_decision':
+            try:
+                from .constrained import SchemaConstraint
+                tokenizer = structured.tokenizer_for(target)
+                if tokenizer is not None:
+                    constraint = await anyio.to_thread.run_sync(SchemaConstraint, tokenizer,
+                        structured.decision_schema(body.tools or [], body.tool_choice))
+            except (ValueError, TypeError) as exc:
+                return error('Unsupported structured decoding schema: ' + str(exc), 'unsupported_schema', 400)
+        options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops,
+            (lambda text: structured.complete_decision(text, body.tools or [], body.tool_choice)) if mode == 'json_decision' else
+            (lambda text: structured.complete_tool_output(text, mode, body.tools or [], body.tool_choice)) if is_structured and mode != 'text' else None,
+            constraint.allowed if constraint else None)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
         include_metrics = request.headers.get("x-local-inference-metrics") == "1"
 
         async def run_chat(emit=None):
             async with generation_slot:
-                return await anyio.to_thread.run_sync(target.generate, prompt, options, trace, cancelled, emit)
+                status_options = {}
+                if hasattr(target, "registry") and emit is not None:
+                    status_options["on_status"] = emit.status
+                result = await anyio.to_thread.run_sync(lambda: target.generate(prompt, options, trace, cancelled,
+                                                       None if is_structured else emit, **status_options))
+                if is_structured and not cancelled.is_set():
+                    try:
+                        result.assistant_message, result.finish_reason = structured.parse(
+                            result.text, result.finish_reason, mode, body.tools or [], body.tool_choice)
+                    except structured.StructuredOutputError as exc:
+                        exc.diagnostics = {"request_id": completion_id, "raw_output": result.text,
+                            "raw_output_with_special_tokens": structured.tokenizer_for(target).decode(result.token_ids, skip_special_tokens=False)
+                                if structured.tokenizer_for(target) else result.text,
+                            "prompt_tokens": len(prompt), "context_limit": target.context_limit,
+                            "requested_max_tokens": body.max_completion_tokens or body.max_tokens,
+                            "effective_max_tokens": max_tokens, "generated_tokens": result.metrics["generated_tokens"],
+                            "finish_reason": result.finish_reason, "tool_format": mode,
+                            "eos_token_ids": result.metrics.get("eos_token_ids"),
+                            "run_id": trace.run_id, "invocation_id": trace.invocation_id}
+                        path = Path('.logs/structured-failures.jsonl')
+                        path.parent.mkdir(exist_ok=True)
+                        with path.open('a', encoding='utf-8') as output:
+                            output.write(json.dumps(exc.diagnostics, ensure_ascii=False) + '\n')
+                        raise
+                return result
 
         if body.stream:
             include_usage = bool(body.stream_options and body.stream_options.include_usage)
@@ -254,6 +334,9 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
             tasks.start_soon(watch_disconnect, request.receive, cancelled, tasks.cancel_scope)
             try:
                 result = await run_chat()
+            except structured.StructuredOutputError as exc:
+                return JSONResponse({"error": {"message": str(exc), "code": "invalid_tool_output",
+                    **({"diagnostics": exc.diagnostics} if include_metrics and hasattr(exc, "diagnostics") else {})}}, status_code=502)
             except CapacityError as exc:
                 return error(str(exc), "capacity_exceeded", 503)
             except Exception:
@@ -264,11 +347,30 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
         if cancelled.is_set():
             return Response(status_code=499)
         payload = {**info, "object": "chat.completion", "usage": usage(result),
-                   "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text},
+                   "choices": [{"index": 0, "message": getattr(result, "assistant_message", {"role": "assistant", "content": result.text}),
                                 "finish_reason": result.finish_reason}]}
         if include_metrics:
             payload["local_metrics"] = result.metrics
         return payload
+
+    @app.post("/v1/chat/tokenize")
+    async def tokenize(body: ChatRequest):
+        try:
+            target = backend.resolve(body.model) if hasattr(backend, "resolve") else backend
+            if not hasattr(backend, "resolve") and body.model != backend.model_id:
+                raise KeyError(body.model)
+            messages = chat_messages(body)
+            structured.validate_request(messages, body.tools or [], body.tool_choice)
+            if body.tools is not None or any(m.get("tool_calls") or m["role"] == "tool" for m in messages):
+                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice, True)
+            else:
+                prompt = await anyio.to_thread.run_sync(target.encode, messages)
+                mode = "text"
+            return {"prompt_tokens": len(prompt), "context_limit": target.context_limit, "tool_format": mode}
+        except KeyError:
+            return error("Model is not registered.", "model_not_found", 404)
+        except ValueError as exc:
+            return error(str(exc), "invalid_request_error", 400)
 
     return app
 
@@ -333,9 +435,13 @@ def baseline_backend(args):
 
 
 def main():
+    from .scheduling import SchedulerOptions
+    from .kv_cache import KVOptions
     parser = argparse.ArgumentParser(description=__doc__)
     baseline_args(parser)
     parser.add_argument("--registry", type=Path, help="JSON model registry configuration")
+    parser.add_argument('--preload', action='store_true')
+    parser.add_argument('--context-limits', type=Path)
     parser.add_argument("--weight-precision", choices=("bfloat16", "int8", "int4", "nf4"), default="bfloat16")
     parser.add_argument("--quantization-method", choices=("torchao", "bitsandbytes"))
     parser.add_argument("--quantization-group-size", type=int, default=128)
@@ -379,7 +485,9 @@ def main():
             (32768 if args.host_budget_mib is None else args.host_budget_mib) * 1024**2,
             args.residency_policy, args.metrics, transfers, scheduler_options, kv_options=kv_options,
             attention_kernel=args.attention_kernel,
+            context_limits=json.loads(args.context_limits.read_text()) if args.context_limits else None,
         )
+        backend.preload_on_start = args.preload
     elif transfers is not None or args.kv_cache or args.weight_precision != "bfloat16" or args.precision_overrides:
         from .registry import ModelRegistry, ModelSpec
         from .quantization import QuantizationConfig
