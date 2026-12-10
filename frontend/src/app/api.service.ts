@@ -53,7 +53,7 @@ export class ApiService {
   renameConversation(id: number, title: string) { return firstValueFrom(this.http.patch<{conversation: Conversation}>(`/api/conversations/${id}`, { title })); }
   deleteConversation(id: number) { return firstValueFrom(this.http.delete(`/api/conversations/${id}`)); }
   messages(id: number) { return firstValueFrom(this.http.get<{messages: ChatMessage[]; latestRun?: ChatRun | null}>(`/api/conversations/${id}/messages`)); }
-  startChat(id: number, body: {content: string; model: string; enabled_tools: string[]; flow_id: number | null; profiling_enabled: boolean}) { return firstValueFrom(this.http.post<{run: ChatRun}>(`/api/conversations/${id}/messages`, body)); }
+  startChat(id: number, body: {content: string; enabled_tools: string[]; flow_id: number; flow_version: number; profiling_enabled: boolean}) { return firstValueFrom(this.http.post<{run: ChatRun}>(`/api/conversations/${id}/messages`, body)); }
   chatRun(id: number, after = 0) { return firstValueFrom(this.http.get<{run: ChatRun}>(`/api/chat-runs/${id}?after=${after}`)); }
   cancelChat(id: number) { return firstValueFrom(this.http.post<{run: ChatRun}>(`/api/chat-runs/${id}/cancel`, {})); }
   resources(projectId: number) { return firstValueFrom(this.http.get<{resources: Resource[]}>(`/api/projects/${projectId}/resources`)); }

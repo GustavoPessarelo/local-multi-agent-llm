@@ -71,7 +71,8 @@ def serialize_chat_run(run: ChatRun, after: int = 0) -> dict:
         "id": run.id,
         "conversationId": run.conversation_id,
         "flowId": run.flow_version.flow_id if run.flow_version_id else None,
-        "flowName": run.flow_version.flow.name if run.flow_version_id else None,
+        "flowName": (run.user_message.metadata.get("flowName") if run.user_message_id else None)
+                    or (run.flow_version.flow.name if run.flow_version_id else None),
         "flowVersion": run.flow_version.version if run.flow_version_id else None,
         "model": run.model,
         "status": run.status,
@@ -260,25 +261,30 @@ def messages(request, conversation_id: int):
     except (ValidationError, ValueError) as error:
         return JsonResponse({"error": str(error)}, status=400)
 
-    user_message = Message.objects.create(conversation=conversation, role="user", content=payload.content)
+    flow = get_object_or_404(Flow, id=payload.flow_id, project=conversation.project)
+    try:
+        version = flow.versions.get(version=payload.flow_version)
+        graph = validate_graph(json.loads(json.dumps(version.graph)))
+        if any(not node.get("model", "").strip() for node in graph["nodes"]):
+            raise ValueError("Configure and save a model for every agent before sending a message.")
+        root = next(node for node in graph["nodes"] if node["id"] == graph["rootId"])
+    except FlowVersion.DoesNotExist:
+        return JsonResponse({"error": "The selected saved playbook version does not exist. Select it again."}, status=400)
+    except (ValueError, TypeError, KeyError) as error:
+        return JsonResponse({"error": str(error)}, status=400)
+
+    user_message = Message.objects.create(conversation=conversation, role="user", content=payload.content,
+        metadata={"flowId": flow.id, "flowName": flow.name, "flowVersion": version.version})
     if conversation.title == "Nova conversa":
         compact = " ".join(payload.content.split())
         conversation.title = compact[:64] + ("…" if len(compact) > 64 else "")
         conversation.save(update_fields=["title", "updated_at"])
-    model = payload.model or settings.LOCAL_LLM_DEFAULT_MODEL
-    version = None
-    if payload.flow_id is not None:
-        flow = get_object_or_404(Flow, id=payload.flow_id, project=conversation.project)
-        try:
-            version = flow.versions.get(version=flow.active_version)
-            validate_graph(json.loads(json.dumps(version.graph)))
-        except FlowVersion.DoesNotExist:
-            return JsonResponse({"error": "O flow não possui uma versão ativa."}, status=400)
     run = ChatRun.objects.create(
         conversation=conversation, user_message=user_message, flow_version=version,
-        model=model, enabled_tools=payload.enabled_tools[:50], profiling_enabled=payload.profiling_enabled,
+        model=root["model"], enabled_tools=payload.enabled_tools[:50], profiling_enabled=payload.profiling_enabled,
     )
-    AuditEvent.objects.create(project=conversation.project, event_type="chat_run_queued", payload={"run_id": run.id, "flow_id": payload.flow_id})
+    AuditEvent.objects.create(project=conversation.project, event_type="chat_run_queued",
+        payload={"run_id": run.id, "flow_id": flow.id, "flow_version": version.version})
     return JsonResponse({"run": serialize_chat_run(run)}, status=202)
 
 

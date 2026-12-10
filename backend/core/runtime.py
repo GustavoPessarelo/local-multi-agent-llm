@@ -69,8 +69,17 @@ def execute_chat_run(run_id):
     append_event(run, "run_started", model=run.model)
     try:
         objective = run.user_message.content if run.user_message_id else ""
-        graph = run.flow_version.graph if run.flow_version_id else {
-            "rootId": "single", "nodes": [{"id": "single", "name": "Agente"}], "edges": []}
+        if not run.flow_version_id:
+            raise ValueError("This chat has no saved playbook version. Select a playbook and submit a new message.")
+        graph = run.flow_version.graph
+        if not graph.get("nodes") or graph.get("rootId") not in {node["id"] for node in graph["nodes"]}:
+            raise ValueError("The saved playbook has no valid root agent.")
+        if any(not node.get("model", "").strip() for node in graph["nodes"]):
+            raise ValueError("The saved playbook must configure a model for every agent.")
+        append_event(run, "playbook_selected", flowId=run.flow_version.flow_id,
+            flowName=run.user_message.metadata.get("flowName", run.flow_version.flow.name) if run.user_message_id else run.flow_version.flow.name,
+            flowVersion=run.flow_version.version, rootId=graph["rootId"],
+            nodeCount=len(graph["nodes"]), edgeCount=len(graph["edges"]))
         history = [{"role": m.role, "content": m.content} for m in
                    run.conversation.messages.exclude(role="tool").filter(pk__lt=run.user_message_id).order_by("created_at")] if run.user_message_id else []
         result = execute_agents(run, graph, run.model, objective, history)

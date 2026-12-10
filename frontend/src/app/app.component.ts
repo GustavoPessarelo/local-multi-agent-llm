@@ -46,6 +46,9 @@ export class AppComponent implements OnInit, OnDestroy {
   conversation: Conversation | null = null;
   selectedFlow: Flow | null = null;
   selectedChatFlowId: number | null = null;
+  chatFlow: Flow | null = null;
+  chatFlowLoading = false;
+  private chatFlowLoadToken = 0;
   graph: FlowGraph = {rootId: '', nodes: [], edges: []};
   selectedNode: FlowNode | null = null;
   selectedEdgeId: string | null = null;
@@ -155,7 +158,8 @@ export class AppComponent implements OnInit, OnDestroy {
       if (preferred && this.models.includes(preferred)) this.model = preferred;
       if (!this.models.includes(this.model) && this.models[0]) this.model = this.models[0];
     } catch { this.models = [this.model]; }
-    if (this.projects[0]) await this.selectProject(this.projects[0]);
+    const preferredProject = Number(localStorage.getItem(`local-agent-project:${this.username}`));
+    if (this.projects.length) await this.selectProject(this.projects.find(p => p.id === preferredProject) ?? this.projects[0]);
     else await this.createProject('Meu primeiro projeto');
   }
 
@@ -175,10 +179,14 @@ export class AppComponent implements OnInit, OnDestroy {
     const token = ++this.projectLoadToken;
     this.sidebarOpen = false;
     this.project = project;
+    localStorage.setItem(`local-agent-project:${this.username}`, String(project.id));
     this.conversation = null;
     this.messages = [];
     this.selectedFlow = null;
     this.selectedChatFlowId = null;
+    this.chatFlow = null;
+    this.chatFlowLoading = false;
+    ++this.chatFlowLoadToken;
     try {
       const [conversations, resources, flows, memories] = await Promise.all([
         this.api.conversations(project.id), this.api.resources(project.id), this.api.flows(project.id), this.api.memories(project.id),
@@ -188,8 +196,12 @@ export class AppComponent implements OnInit, OnDestroy {
       this.resources = resources.resources;
       this.flows = flows.flows;
       this.memories = memories.memories;
+      const preferredFlow = Number(localStorage.getItem(this.chatFlowStorageKey()));
+      if (this.flows.some(flow => flow.id === preferredFlow)) await this.selectChatFlow(preferredFlow);
+      if (token !== this.projectLoadToken) return;
       if (this.conversations[0]) await this.selectConversation(this.conversations[0]); else await this.newConversation();
-      if (this.flows[0]) await this.selectFlow(this.flows[0]);
+      const editorFlow = this.flows.find(flow => flow.id === this.selectedChatFlowId) ?? this.flows[0];
+      if (editorFlow) await this.selectFlow(editorFlow, false);
     } catch (error) { this.fail(error); }
     finally { this.render(); }
   }
@@ -219,8 +231,6 @@ export class AppComponent implements OnInit, OnDestroy {
       this.currentRun = response.latestRun ? (await this.api.chatRun(response.latestRun.id)).run : null;
       if (this.currentRun) {
         this.runEvents = this.currentRun.events;
-        this.selectedChatFlowId = this.currentRun.flowId;
-        this.model = this.currentRun.model;
         if (this.isActive(this.currentRun)) {
           this.busy = true;
           this.messages.push({role: 'assistant', content: this.currentRun.output || '', metadata: {chatRunId: this.currentRun.id}});
@@ -278,10 +288,40 @@ export class AppComponent implements OnInit, OnDestroy {
   titleKeydown(event: KeyboardEvent) { if (event.key === 'Enter') { event.preventDefault(); void this.renameConversation(); } }
   onComposerKeydown(event: KeyboardEvent) { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void this.send(); } }
 
+  private chatFlowStorageKey() { return `local-agent-chat-flow:${this.username}:${this.project?.id}`; }
+
+  get chatFlowIssue() {
+    if (this.chatFlowLoading) return 'Carregando playbook salvo…';
+    const graph = this.chatFlow?.graph;
+    if (!this.chatFlow || !graph || !this.chatFlow.activeVersion || !graph.nodes.some(n => n.id === graph.rootId))
+      return 'Selecione um playbook salvo antes de enviar.';
+    if (graph.nodes.some(n => !n.model?.trim())) return 'Configure o modelo de cada agente e salve uma versão do playbook.';
+    return '';
+  }
+
+  async selectChatFlow(id: number | null) {
+    const token = ++this.chatFlowLoadToken;
+    this.selectedChatFlowId = id === null ? null : Number(id);
+    this.chatFlow = null;
+    this.chatFlowLoading = false;
+    if (id === null) { localStorage.removeItem(this.chatFlowStorageKey()); this.render(); return; }
+    this.chatFlowLoading = true;
+    this.render();
+    try {
+      if (!this.flows.some(flow => flow.id === Number(id))) throw new Error('Playbook indisponível neste projeto. Selecione outro.');
+      const {flow} = await this.api.flow(Number(id));
+      if (token !== this.chatFlowLoadToken) return;
+      this.chatFlow = {...flow, graph: flow.graph ? this.copyGraph(flow.graph) : undefined};
+      localStorage.setItem(this.chatFlowStorageKey(), String(flow.id));
+    } catch (error) { if (token === this.chatFlowLoadToken) { this.selectedChatFlowId = null; this.fail(error); } }
+    finally { if (token === this.chatFlowLoadToken) { this.chatFlowLoading = false; this.render(); } }
+  }
+
   async send() {
     if (!this.input.trim() || !this.conversation || this.busy) return;
+    if (this.chatFlowIssue) { this.error = this.chatFlowIssue; this.render(); return; }
+    const flow = this.chatFlow!;
     const content = this.input.trim();
-    localStorage.setItem('local-agent-model', this.model);
     const conversationId = this.conversation.id;
     this.input = '';
     this.messages = [...this.messages, {role: 'user', content}, {role: 'assistant', content: ''}];
@@ -292,8 +332,8 @@ export class AppComponent implements OnInit, OnDestroy {
     this.render();
     try {
       const response = await this.api.startChat(conversationId, {
-        content, model: this.model, enabled_tools: this.enabledTools,
-        flow_id: this.selectedChatFlowId, profiling_enabled: this.profilingEnabled,
+        content, enabled_tools: this.enabledTools,
+        flow_id: flow.id, flow_version: flow.activeVersion, profiling_enabled: this.profilingEnabled,
       });
       this.currentRun = response.run;
       const placeholder = this.messages[this.messages.length - 1];
@@ -542,6 +582,7 @@ export class AppComponent implements OnInit, OnDestroy {
   async upload(event: Event) {
     const file = (event.target as HTMLInputElement).files?.[0];
     if (!file || !this.project) return;
+    const projectId = this.project.id;
     try { const result = await this.api.upload(this.project.id, file); this.resources = [result.resource, ...this.resources]; this.notice = `${file.name} adicionado.`; }
     catch (error) { this.fail(error); } finally { this.render(); }
   }
@@ -603,13 +644,18 @@ export class AppComponent implements OnInit, OnDestroy {
   }
   async importGraph(event: Event) {
     const file = (event.target as HTMLInputElement).files?.[0];
-    if (!file) return;
+    if (!file || !this.project) return;
     try {
       const graph = JSON.parse(await file.text()) as FlowGraph;
       if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !graph.rootId) throw new Error('JSON de playbook inválido.');
-      this.stopDrag?.(true);
-      this.graph = this.copyGraph(graph); this.selectedNode = this.graph.nodes[0] ?? null; this.selectedEdgeId = null;
-      this.notice = 'Playbook importado. Salve uma nova versão para validar e persistir.';
+      const root = graph.nodes.find(node => node.id === graph.rootId);
+      if (!root) throw new Error('Defina um agente root válido.');
+      const result = await this.api.createFlow(projectId, {name: root.name || file.name.replace(/\.json$/i, ''), graph});
+      if (this.project?.id !== projectId) return;
+      this.flows = [result.flow, ...this.flows];
+      await this.selectFlow(result.flow, false);
+      await this.selectChatFlow(result.flow.id);
+      this.notice = `Playbook importado e salvo: ${result.flow.name} · v${result.flow.activeVersion}. Selecionado no chat.`;
     } catch (error) { this.fail(error); }
     finally { (event.target as HTMLInputElement).value = ''; this.render(); }
   }
@@ -636,7 +682,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
   async selectFlowById(id: number) { const flow = this.flows.find(f => f.id === Number(id)); if (flow) await this.selectFlow(flow); }
   async createCollaborativeFlow() { const template = this.flowTemplates.find(t => t.key === 'collaborative-agents'); if (template) await this.createFlow(template); }
-  async selectFlow(flow: Flow) {
+  async selectFlow(flow: Flow, selectForChat = true) {
     this.stopDrag?.(true);
     const token = ++this.flowLoadToken;
     this.selectedFlow = {...flow};
@@ -648,6 +694,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.flowLoading = !flow.graph;
     this.layoutStatus = '';
     this.render();
+    if (selectForChat) void this.selectChatFlow(flow.id);
     // Version-history latency must not delay opening the graph or inspector.
     void this.api.flowVersions(flow.id).then(result => {
       if (token === this.flowLoadToken) { this.flowVersions = result.versions; this.render(); }
@@ -949,6 +996,7 @@ export class AppComponent implements OnInit, OnDestroy {
           if (this.pendingPositions.get(id)?.get(nodeId) === position) this.pendingPositions.get(id)!.delete(nodeId);
         }
         this.notice = `Flow salvo na versão ${result.version.version}.`;
+        if (this.selectedChatFlowId === id) await this.selectChatFlow(id);
       });
     } catch (error) { this.fail(error); }
     finally { this.savingFlow = false; this.render(); }
