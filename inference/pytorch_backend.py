@@ -231,6 +231,7 @@ class PyTorchBackend:
         reused = transaction.reused if transaction else 0
         inputs = torch.tensor([prompt[reused:]], dtype=torch.long, device=self.device)
         consumed = prompt[reused:]
+        generated = []
         for _ in range(options.max_tokens):
             if cancelled.is_set():
                 return
@@ -240,8 +241,17 @@ class PyTorchBackend:
             if transaction:
                 transaction.tokens.extend(consumed)
             logits = output.logits[:, -1, :]
+            if options.allowed_tokens is not None:
+                allowed = options.allowed_tokens(generated)
+                allowed = [token for token in allowed if 0 <= token < logits.shape[-1]]
+                if not allowed:
+                    raise ValueError('Structured decoding vocabulary has no valid token.')
+                mask = torch.full_like(logits, float('-inf'))
+                mask[:, allowed] = 0
+                logits = logits + mask
             inputs = self._select_token(logits, options, generator)
             token = inputs.item()
+            generated.append(token)
             consumed = [token]
             if pipeline is not None:
                 pipeline.collect()
@@ -327,6 +337,7 @@ class PyTorchBackend:
                 "temperature": options.temperature, "top_p": options.top_p, "seed": options.seed,
                 "prompt_tokens": len(prompt), "generated_tokens": len(token_ids),
                 "eos_token_ids": sorted(self.eos_ids),
+                "constrained_decoding": options.allowed_tokens is not None,
                 "queue_and_prepare_ms": elapsed_ms(trace.received_at, started),
                 "prefill_ms": prefill_ms, "decode_ms": decode_ms,
                 "ttft_ms": elapsed_ms(trace.received_at, first) if first is not None else None,

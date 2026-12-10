@@ -256,7 +256,7 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
             if is_structured:
                 if body.response_format:
                     raise ValueError("Use tools or response_format, not both.")
-                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice)
+                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice, True)
             else:
                 prompt = await anyio.to_thread.run_sync(target.encode, messages)
             remaining = target.context_limit - len(prompt)
@@ -271,8 +271,20 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
                              request.headers.get("x-local-agent-protocol") == "delegate-v1" and not is_structured,
                              request.headers.get("x-local-session-id"), request.headers.get("x-local-agent-role"),
                              request.headers.get("x-local-invocation-id"), request.headers.get("x-local-parent-invocation-id"))
+        constraint = None
+        if mode == 'json_decision':
+            try:
+                from .constrained import SchemaConstraint
+                tokenizer = structured.tokenizer_for(target)
+                if tokenizer is not None:
+                    constraint = await anyio.to_thread.run_sync(SchemaConstraint, tokenizer,
+                        structured.decision_schema(body.tools or [], body.tool_choice))
+            except (ValueError, TypeError) as exc:
+                return error('Unsupported structured decoding schema: ' + str(exc), 'unsupported_schema', 400)
         options = GenerationOptions(max_tokens, body.temperature, body.top_p, body.seed, stops,
-            (lambda text: structured.complete_tool_output(text, mode, body.tools or [], body.tool_choice)) if is_structured else None)
+            (lambda text: structured.complete_decision(text, body.tools or [], body.tool_choice)) if mode == 'json_decision' else
+            (lambda text: structured.complete_tool_output(text, mode, body.tools or [], body.tool_choice)) if is_structured and mode != 'text' else None,
+            constraint.allowed if constraint else None)
         cancelled = Event()
         info = {"id": completion_id, "created": int(time()), "model": body.model}
         include_metrics = request.headers.get("x-local-inference-metrics") == "1"
@@ -350,7 +362,7 @@ def create_app(backend: InferenceBackend, *, manage_backend: bool = True) -> Fas
             messages = chat_messages(body)
             structured.validate_request(messages, body.tools or [], body.tool_choice)
             if body.tools is not None or any(m.get("tool_calls") or m["role"] == "tool" for m in messages):
-                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice)
+                prompt, mode = await anyio.to_thread.run_sync(structured.encode, target, messages, body.tools or [], body.tool_choice, True)
             else:
                 prompt = await anyio.to_thread.run_sync(target.encode, messages)
                 mode = "text"

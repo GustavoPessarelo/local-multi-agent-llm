@@ -123,8 +123,8 @@ def mode_for(target):
     return "json_envelope"
 
 
-def encode(target, messages, tools, choice):
-    mode = mode_for(target)
+def encode(target, messages, tools, choice, constrained=False):
+    mode = ('json_decision' if tools and choice != 'none' else 'text') if constrained else mode_for(target)
     messages = deepcopy(messages)
     for message in messages:
         if message["role"] == "developer":
@@ -134,7 +134,7 @@ def encode(target, messages, tools, choice):
         for message in messages:
             for call in message.get("tool_calls", []):
                 call["function"]["arguments"] = json.loads(call["function"]["arguments"])
-    else:
+    elif mode != 'text':
         instruction = ('Respond only with one JSON object: {"type":"tool_calls","tool_calls":'
                        '[{"name":"function_name","arguments":{}}]} or '
                        '{"type":"final","content":"your substantive answer"}. '
@@ -147,11 +147,21 @@ def encode(target, messages, tools, choice):
             elif message.get("tool_calls"):
                 message["content"] = json.dumps({"type": "tool_calls", "content": message.get("content"),
                                                   "tool_calls": message["tool_calls"]})
+                message.pop('tool_calls', None)
+    if mode == 'text':
+        instruction = 'Tools are disabled. Answer the assigned task directly in ordinary text. Never output tool-call JSON or tool tags.'
+        # The tokenizer's real template still renders historical tool pairs.
+        if tokenizer_for(target):
+            for message in messages:
+                for call in message.get('tool_calls', []):
+                    call['function']['arguments'] = json.loads(call['function']['arguments'])
     instruction += (('Do not call any function. Give your substantive final answer as ordinary assistant text using the actual tool results.'
-                     if mode == 'qwen_tool_call' else 'Do not call any function. Return only {"type":"final","content":"your substantive answer using the actual tool results"}.') if choice == "none" else
+                     if mode in ('qwen_tool_call', 'text') else 'Do not call any function. Return only {"type":"final","content":"your substantive answer using the actual tool results"}.') if choice == "none" else
                     "You must call " + choice["function"]["name"] + "." if isinstance(choice, dict) else
                     "You must call at least one available function." if choice == "required" else "")
     if instruction:
+        if mode == 'json_decision':
+            instruction += ' Keep the decision compact. Delegated tasks should be brief; original input is already shared. Use final only when you can answer or have exhausted useful authorized actions.'
         messages.insert(0, {"role": "system", "content": instruction})
     if mode == "qwen_tool_call":
         prompt = tokenizer_for(target).apply_chat_template(messages, tools=tools, tokenize=True, add_generation_prompt=True)
@@ -160,12 +170,46 @@ def encode(target, messages, tools, choice):
     return prompt, mode
 
 
+def decision_schema(tools, choice='auto'):
+    alternatives = []
+    for tool in tools:
+        function = tool['function']
+        if isinstance(choice, dict) and function['name'] != choice['function']['name']:
+            continue
+        alternatives.append({'type': 'object', 'properties': {
+            'name': {'type': 'string', 'enum': [function['name']]},
+            'arguments': deepcopy(function.get('parameters', {'type': 'object'}))},
+            'required': ['name', 'arguments'], 'additionalProperties': False})
+    decisions = []
+    if alternatives and choice != 'none':
+        decisions.append({'type': 'object', 'properties': {'type': {'type': 'string', 'enum': ['tool_calls']},
+            'tool_calls': {'type': 'array', 'minItems': 1, 'maxItems': 8,
+                          'items': {'anyOf': alternatives}}},
+            'required': ['type', 'tool_calls'], 'additionalProperties': False})
+    if choice not in ('required',) and not isinstance(choice, dict):
+        decisions.append({'type': 'object', 'properties': {'type': {'type': 'string', 'enum': ['final']},
+            'content': {'type': 'string', 'minLength': 1, 'maxLength': 1024}},
+            'required': ['type', 'content'], 'additionalProperties': False})
+    if not decisions:
+        raise ValueError('No structured decisions are available.')
+    return {'anyOf': decisions}
+
+
+def contains_tool_syntax(text):
+    return bool(re.search(r'<\/?tool_call|"(?:tool_calls|tool_call_id)"\s*:|\bcall_agent\s*\(', text)
+                or (re.search(r'"arguments"\s*:', text) and re.search(r'"(?:name|function)"\s*:', text)))
+
+
 def parse(text, finish, mode, tools, choice):
     """Accept a complete fallback call envelope; discard any premature answer."""
     try:
         if finish not in {"stop", "length"}:
             raise ValueError(f"Structured generation ended with {finish}; no calls are executable.")
         content, calls = None, []
+        if mode == 'text':
+            if finish != 'stop' or not text.strip() or contains_tool_syntax(text):
+                raise ValueError('Incomplete direct answer or textual tool call; no calls were executed.')
+            return {'role': 'assistant', 'content': text.strip()}, 'stop'
         if mode == "qwen_tool_call":
             if "<tool_call" in text or "</tool_call" in text:
                 parts = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.S)
@@ -187,11 +231,14 @@ def parse(text, finish, mode, tools, choice):
             # unambiguous final answer. Never reinterpret broken JSON or tool
             # syntax as text, and never allow a length-limited final answer.
             if (choice == "none" and finish == "stop" and source.strip()
+                    and not contains_tool_syntax(source)
                     and not source.startswith(("{", "[", "`", "<"))
                     and not re.search(r'"(?:tool_calls|tool_call_id)"\s*:', source)
                     and "<tool_call" not in source and "</tool_call" not in source):
                 return {"role": "assistant", "content": source.strip()}, "stop"
             envelope, end = DECODER.raw_decode(source)
+            if mode == 'json_decision':
+                validate_arguments(envelope, decision_schema(tools, choice))
             # Native non-streaming servers cannot be interrupted at a parsed
             # JSON boundary. Only a complete tool envelope may ignore its tail;
             # final answers still require exactly one complete response.
@@ -221,6 +268,8 @@ def parse(text, finish, mode, tools, choice):
             raise ValueError("Model did not produce the required function call.")
         if not normalized and not content:
             raise ValueError("Empty structured answer.")
+        if not normalized and contains_tool_syntax(content):
+            raise ValueError('Tool-call syntax cannot be published as a final textual answer.')
         message = {"role": "assistant", "content": content}
         if normalized:
             message["tool_calls"] = normalized
@@ -238,4 +287,20 @@ def complete_tool_output(text, mode, tools, choice):
     try:
         return parse(text, 'stop', mode, tools, choice)[1] == 'tool_calls'
     except StructuredOutputError:
+        return False
+
+
+def complete_decision(text, tools, choice):
+    if not text.rstrip().endswith('}'):
+        return False
+    try:
+        # Full schema validation catches unsupported keywords not enforced by
+        # a particular grammar engine. Parsing remains the execution boundary.
+        value, end = DECODER.raw_decode(text.lstrip())
+        if text.lstrip()[end:].strip():
+            return False
+        validate_arguments(value, decision_schema(tools, choice))
+        parse(text, 'stop', 'json_decision', tools, choice)
+        return True
+    except (ValueError, TypeError, KeyError):
         return False

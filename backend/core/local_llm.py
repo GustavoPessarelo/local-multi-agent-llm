@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from time import monotonic
 from urllib.parse import urlparse
 
@@ -134,6 +135,12 @@ def _structured_choice(choice, tools=None, tool_choice="auto"):
     """Validate complete responses before exposing executable function calls."""
     message = choice["message"]
     calls = message.get("tool_calls") or []
+    text = message.get('content') or ''
+    if not calls and (re.search(r'<\/?tool_call|"(?:tool_calls|tool_call_id)"\s*:|\bcall_agent\s*\(', text)
+                      or (re.search(r'"arguments"\s*:', text) and re.search(r'"(?:name|function)"\s*:', text))):
+        error = InferenceProtocolError('A textual tool call cannot be published as a final answer; no tools were executed.')
+        error.diagnostics = {'raw_output': text, 'finish_reason': choice.get('finish_reason')}
+        raise error
     if choice.get("finish_reason") not in {"stop", "tool_calls"}:
         raise RuntimeError("Structured response is incomplete: " + str(choice.get("finish_reason")))
     if bool(calls) != (choice.get("finish_reason") == "tool_calls"):

@@ -38,6 +38,7 @@ class GenerationOptions:
     seed: int | None = None
     stop: tuple[str, ...] = ()
     stop_on_output: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
+    allowed_tokens: Callable[[list[int]], list[int]] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

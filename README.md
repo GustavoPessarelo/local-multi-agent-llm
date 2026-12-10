@@ -1289,8 +1289,19 @@ assistant content with multiple `tool_calls`, and matched `tool` results.
 Missing/duplicate call IDs and unresolved results are rejected before generation.
 The inference service formats and parses responses; only callers execute tools.
 
-The custom backend uses the tokenizer's Qwen tool template when recognized.
-Other templates use an explicit `tool_calls`/`final` JSON envelope. Admission
+Tools-enabled custom PyTorch requests use an explicit schema-constrained
+`tool_calls`/`final` decision, rendered through the model's chat template.
+[LM Format Enforcer](https://github.com/noamgat/lm-format-enforcer) 0.11.3 masks
+logits before temperature/top-p sampling. Function names, argument types and
+delegation ID enums come from the caller's actual definitions. Tokenizer trie
+data is cached; parser state is private to each request. No model, CUDA, transfer,
+residency or KV implementation is replaced. Complete valid tool and final
+decisions stop generation immediately. Token limits still apply: a valid prefix
+that exhausts the budget remains an error, never an executable partial call.
+Direct-answer recovery (`tool_choice: none`) uses unmasked ordinary text and
+rejects embedded tool-call syntax, as does the Django client before publishing.
+An individual specialist failure does not disable other authorized specialists.
+Admission
 counts the complete rendered token sequence, including schemas and history,
 reserving the requested completion budget. `/v1/models` exposes the custom
 service's effective context limit and tool format. Structured streaming buffers
@@ -1303,10 +1314,17 @@ when only that trailing answer hits the length limit. Truncated calls and final
 answers are rejected. The configured native adapter uses buffered completions,
 so it discards the tail after generation rather than interrupting the engine.
 There is no automatic corrective generation. With `tool_choice: none`, complete
-ordinary final text is accepted, but malformed JSON and embedded tool protocol
-are rejected. Function arguments are checked using JSON Schema (`jsonschema` in
+ordinary final text is accepted, but embedded tool protocol is rejected.
+Malformed structured decisions are rejected. Function arguments are checked using JSON Schema (`jsonschema` in
 the inference environment); the demonstration caller revalidates before execution.
-Callers remain responsible for execution permissions.
+Callers remain responsible for execution permissions. Configured native profiles
+forward the same decision schema using vLLM's `response_format.json_schema` or
+TensorRT-LLM's `response_format: {type: json, schema: ...}`. The TensorRT launcher
+enables XGrammar via `inference/trtllm-guided.yaml`. Unsupported native schemas
+produce errors; there is no retry without constraints. Native profile forwarding
+is protocol-tested; live constrained verification uses the selected PyTorch engine.
+See the [vLLM API](https://docs.vllm.ai/en/latest/features/structured_outputs.html)
+and [TensorRT-LLM guided decoding](https://nvidia.github.io/TensorRT-LLM/1.3.0/features/guided-decoding.html).
 
 The gateway keeps native engines and their precision/model selections intact.
 Configure each native engine's `tool_calling` as `native` only when its server

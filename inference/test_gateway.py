@@ -108,3 +108,30 @@ class GatewayTests(TestCase):
                 self.assertEqual(client.post("/v1/chat/completions", json={**body, "max_tokens": 4096}).status_code, 400)
         with TestClient(create_gateway(self.config(), httpx.MockTransport(upstream))) as client:
             self.assertEqual(client.post("/v1/chat/completions", json=body).json()["error"]["code"], "unsupported_tools")
+
+    def test_native_schema_profiles_forward_constraints_and_disable_them_for_direct_answers(self):
+        from unittest.mock import patch
+        class Tokenizer:
+            def apply_chat_template(self, messages, **kwargs): return [1] * 100
+        for profile in ('vllm_json_schema', 'trtllm_json_schema'):
+            config = self.config()
+            config['engines']['vllm'].update(tool_calling='json_envelope', structured_output=profile,
+                context_limit=4096, tokenizers={'vllm/test': 'fixture'})
+            def upstream(request):
+                body = json.loads(request.content)
+                if body['messages'][0]['content'].startswith('Tools are disabled'):
+                    self.assertNotIn('response_format', body)
+                    text = 'The result is 5.'
+                else:
+                    format = body['response_format']
+                    schema = format['json_schema']['schema'] if profile == 'vllm_json_schema' else format['schema']
+                    self.assertIn('anyOf', schema)
+                    text = '{"type":"final","content":"The result is 5."}'
+                return httpx.Response(200, json={'choices': [{'message': {'role': 'assistant', 'content': text}, 'finish_reason': 'stop'}]})
+            with patch('transformers.AutoTokenizer.from_pretrained', return_value=Tokenizer()):
+                with TestClient(create_gateway(config, httpx.MockTransport(upstream))) as client:
+                    for choice in ('auto', 'none'):
+                        response = client.post('/v1/chat/completions', json={'model': 'vllm/test',
+                            'messages': [{'role': 'user', 'content': 'Calculate'}], 'tools': TOOLS, 'tool_choice': choice})
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual(response.json()['choices'][0]['message']['content'], 'The result is 5.')

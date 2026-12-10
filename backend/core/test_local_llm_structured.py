@@ -12,6 +12,12 @@ TOOLS = [{"type": "function", "function": {"name": "multiply", "parameters": {"t
 
 @override_settings(LOCAL_LLM_BASE_URL="http://127.0.0.1:1235/v1", LOCAL_LLM_SEED=None)
 class StructuredClientTests(SimpleTestCase):
+    def test_textual_call_cannot_be_published_as_final_content(self):
+        for text in ('>{"name":"call_agent","arguments":{"agent_id":"memory","task":"Check"}}',
+                     '{"arguments":{},"function":"call_agent"}', '<tool_call>{}</tool_call>'):
+            with self.assertRaises(local_llm.InferenceProtocolError):
+                local_llm._structured_choice({'message': {'role': 'assistant', 'content': text}, 'finish_reason': 'stop'}, TOOLS)
+
     def test_complete_preserves_nullable_content_and_tool_ids(self):
         choice = {"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
             "tool_calls": [{"id": "call_actual", "type": "function", "function": {"name": "multiply", "arguments": '{"a":17,"b":23}'}}]}}

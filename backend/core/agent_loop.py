@@ -213,8 +213,6 @@ class AgentSession:
         if not child_id and previous and previous['evidence'] == evidence:
             self.emit('delegation_blocked', parent, toAgentId=target, task=arguments['task'], error=previous['result'].get('error', 'Specialist failed.'))
             parent['blocked_delegations'] = parent.get('blocked_delegations', 0) + 1
-            if parent['blocked_delegations'] >= 2:
-                self.direct_answer(parent, 'Repeated identical failed delegations have no new evidence. Synthesize available results and explicitly report failures.')
             return {**previous['result'], 'reused_failure': True,
                     'guidance': 'Not re-executed without new evidence. Try a different task or specialist, or synthesize with this failure disclosed.'}
         if not child_id:

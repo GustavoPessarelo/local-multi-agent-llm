@@ -162,7 +162,7 @@ def create_gateway(config, transport=None):
         if spec.get("tool_calling") == "native":
             target.tokenizer = tokenizer
         prompt, mode = await anyio.to_thread.run_sync(structured.encode, target,
-            body["messages"], body.get("tools") or [], body.get("tool_choice", "auto"))
+            body["messages"], body.get("tools") or [], body.get("tool_choice", "auto"), bool(spec.get('structured_output')))
         return prompt, mode, rendered
 
     @app.post("/v1/chat/tokenize")
@@ -280,6 +280,14 @@ def create_gateway(config, transport=None):
                         body.pop("max_completion_tokens", None)
                         body.pop("tools", None)
                         body.pop("tool_choice", None)
+                        if tools and tool_choice != 'none' and spec.get('structured_output'):
+                            schema = structured.decision_schema(tools, tool_choice)
+                            if spec['structured_output'] == 'vllm_json_schema':
+                                body['response_format'] = {'type': 'json_schema', 'json_schema': {'name': 'agent_decision', 'schema': schema}}
+                            elif spec['structured_output'] == 'trtllm_json_schema':
+                                body['response_format'] = {'type': 'json', 'schema': schema}
+                            else:
+                                raise ValueError('Unknown native structured-output capability.')
                     elif capability != "native":
                         raise ValueError("Unknown tool_calling capability.")
                     # Buffer structured native output too: partial calls cannot escape validation.
